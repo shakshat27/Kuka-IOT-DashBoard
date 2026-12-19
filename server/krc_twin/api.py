@@ -87,7 +87,10 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
                 history.append(frame)
                 recorder.tick(frame)
                 snap["recording"] = recorder.status()
-                condition_tick()
+                try:   # condition monitoring must never cost the real-time twin its frames
+                    condition_tick()
+                except Exception:
+                    log.exception("condition monitoring error")
                 st = engine.state()
                 snap["condition"] = {"learning": st["learning"], "baseline_done": st["baseline_done"],
                                      "baseline_needed": st["baseline_needed"],

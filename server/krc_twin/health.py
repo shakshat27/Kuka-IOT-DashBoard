@@ -172,7 +172,10 @@ class HealthEngine:
             events = self._close(self.window, t)
             self.window = _Window(t)
         w = self.window
-        w.n += 1
+        # only samples that carry controller data count towards window coverage: while the link
+        # is down the sample is empty, and such a window must not be judged or learned from
+        if any(k.startswith("joint.") for k in sample):
+            w.n += 1
         for j in self.joints:
             sp = sample.get(f"joint.{j}.speed")
             pos = sample.get(f"joint.{j}.position")
@@ -199,6 +202,8 @@ class HealthEngine:
         return events
 
     def _coverage_ok(self, w: _Window, t_end: float) -> bool:
+        if w.n == 0:
+            return False
         if not self.sample_hz:
             return w.n >= 3
         return w.n >= 0.5 * self.sample_hz * (t_end - w.start)
@@ -237,6 +242,8 @@ class HealthEngine:
 
         events = self._hard_limits(t_end, w)
         if self.learning:
+            if not feats:
+                return events      # nothing measured: this window doesn't count towards the baseline
             for name, (y, x) in feats.items():
                 m = self.models.get(name)
                 if m:

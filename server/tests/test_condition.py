@@ -91,6 +91,22 @@ def test_hard_limit_alarms_once_and_clears_once():
     assert [e.level for e in a1] == ["alarm", "ok"]
 
 
+def test_link_down_during_learning_does_not_complete_baseline():
+    """Empty samples (controller unreachable) must neither count as baseline nor fake a 'learned' event."""
+    cfg = HealthConfig(window_s=10, baseline_windows=5)
+    eng = HealthEngine(cfg, J, sample_hz=20)
+    events = []
+    for k in range(20 * 600):          # 10 minutes at 20 Hz with nothing from the controller
+        events += eng.ingest(k / 20, {})
+    assert eng.learning and eng.baseline_done == 0
+    assert not any(e.message.startswith("baseline learned") for e in events)
+    model, t0 = SimModel(seed=1), 600.0  # link comes up: learning proceeds normally
+    for k in range(20 * 80):
+        s = model.step(0.05)
+        events += eng.ingest(t0 + k / 20, sample(s))
+    assert not eng.learning
+
+
 def test_baseline_survives_restart():
     eng, _ = run(2.5)
     st = eng.baseline_state()
