@@ -1,9 +1,9 @@
-import { KukaRobotDashboard } from "@/components/kuka-robot-dashboard"
+import { TwinDashboard } from "@/components/twin/twin-dashboard"
 
 export default function Home() {
   return (
     <main className="min-h-screen bg-background">
-      <KukaRobotDashboard />
+      <TwinDashboard />
     </main>
   )
 }

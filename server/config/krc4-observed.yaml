@@ -1,0 +1,48 @@
+# Profile built from node IDs observed on a real KRC (see docs/observed_nodes.md).
+# Credentials are never stored here: they come from the environment variables named below.
+
+controller:
+  endpoint: opc.tcp://172.30.0.10:4840
+  username_env: KRC_OPCUA_USER
+  password_env: KRC_OPCUA_PASSWORD
+  # "None", or "Basic256Sha256,SignAndEncrypt,<client_cert.der>,<client_key.pem>[,<server_cert.der>]"
+  security: None
+  connect_timeout_s: 5.0
+  session_timeout_s: 30.0
+  sampling_interval_ms: 50
+  publishing_interval_ms: 100
+  # Liveness: the server is polled this often; if nothing (heartbeat or data) arrives for
+  # stale_after_s the whole snapshot is marked stale. Values themselves only change on motion,
+  # so per-value age is NOT used to decide staleness.
+  heartbeat_interval_s: 1.0
+  stale_after_s: 3.0
+  reconnect_min_s: 0.5
+  reconnect_max_s: 30.0
+
+namespaces:
+  # uri: set once known (krc-twin probe prints the namespace array). Until then the observed
+  # index is used.
+  robot:  { uri: null, fallback_index: 8 }
+  device: { uri: null, fallback_index: 7 }
+
+joints:
+  count: 6
+  position: "{robot};s=5001.Robot.Axes.A{n}.ParameterSet.ActualPosition"
+  motor_temperature: "{robot};s=5001.Robot.PowerTrains.PTA{n}.Motor_1.ParameterSet.MotorTemperature"
+  # Used only when the server exposes no EngineeringUnits property on the position node.
+  default_position_unit: deg
+
+device:
+  manufacturer: "{device};i=19093"
+  model: "{device};i=19095"
+  user_level: "{device};i=19108"
+  components_folder: "{device};i=5102"
+
+stream:
+  rate_hz: 20
+  history_s: 300
+
+recordings_dir: recordings
+
+# Which kinematic profile the twin uses. See server/krc_twin/profiles/.
+robot_profile: kr6_r900_sixx

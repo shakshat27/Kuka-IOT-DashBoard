@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "krc-twin"
+version = "0.2.0"
+description = "Read-only OPC UA bridge and digital twin for KUKA KRC controllers"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  "asyncua>=2.2,<3",
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.29",
+  "pydantic>=2.6,<3",
+  "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27", "websockets>=12"]
+
+[project.scripts]
+krc-twin = "krc_twin.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["krc_twin*"]
+
+[tool.setuptools.package-data]
+krc_twin = ["profiles/*.json"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

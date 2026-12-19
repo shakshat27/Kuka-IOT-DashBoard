@@ -1,0 +1,17 @@
+{
+  "id": "kr6_r900_sixx",
+  "name": "KR 6 R900 sixx (KR AGILUS)",
+  "verified": false,
+  "note": "Link lengths, joint axes and limits are from the public datasheet / ROS-Industrial style conventions as recalled, NOT measured. Confirm sign and zero of every axis against the real robot (jog one axis at a time and compare the twin) before trusting the twin for anything.",
+  "units": "metres, degrees",
+  "joints": [
+    { "name": "A1", "origin": [0.0,   0.0, 0.0],   "axis": [0, 0, -1], "limits_deg": [-170, 170], "sign": 1, "offset_deg": 0 },
+    { "name": "A2", "origin": [0.025, 0.0, 0.400], "axis": [0, 1, 0],  "limits_deg": [-190, 45],  "sign": 1, "offset_deg": 0 },
+    { "name": "A3", "origin": [0.455, 0.0, 0.0],   "axis": [0, 1, 0],  "limits_deg": [-120, 156], "sign": 1, "offset_deg": 0 },
+    { "name": "A4", "origin": [0.0,   0.0, 0.035], "axis": [-1, 0, 0], "limits_deg": [-185, 185], "sign": 1, "offset_deg": 0 },
+    { "name": "A5", "origin": [0.420, 0.0, 0.0],   "axis": [0, 1, 0],  "limits_deg": [-120, 120], "sign": 1, "offset_deg": 0 },
+    { "name": "A6", "origin": [0.080, 0.0, 0.0],   "axis": [-1, 0, 0], "limits_deg": [-350, 350], "sign": 1, "offset_deg": 0 }
+  ],
+  "flange": [0.0, 0.0, 0.0],
+  "home_deg": [0, -90, 90, 0, 0, 0]
+}
