@@ -33,6 +33,8 @@ def settings(tmp_path, creds):
     c.reconnect_max_s = 1.0
     c.publishing_interval_ms = 50
     s.recordings_dir = tmp_path / "recordings"
+    s.health.db = tmp_path / "condition.sqlite"
+    s.health.trend_bucket_s = 1
     s.stream.rate_hz = 20
     return s
 

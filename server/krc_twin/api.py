@@ -21,15 +21,36 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from .bridge import KrcBridge
+import time
+
 from .config import Settings
+from .health import HealthEngine
 from .profile import forward_kinematics
 from .recorder import History, Recorder, RecordingError, frame_from_snapshot, motion_stats
+from .trends import TrendStore
 
 log = logging.getLogger(__name__)
 
 
 class StartRecording(BaseModel):
     name: str = Field("", max_length=80)
+
+
+class WearRequest(BaseModel):
+    kind: str = Field("gearbox", pattern="^(gearbox|fan)$")
+    axis: int = Field(3, ge=1, le=6)
+    ramp_s: float = Field(300, gt=0, le=7 * 86400)
+    severity: float = Field(0.6, gt=0, le=1.0)
+
+
+def vibration_map(settings: Settings) -> dict[str, dict[str, str]]:
+    """joint -> {feature: signal key} for external signals tagged with a joint."""
+    out: dict[str, dict[str, str]] = {}
+    for src in settings.external_sources:
+        for key, sig in src.signals.items():
+            if sig.joint:
+                out.setdefault(sig.joint, {})[key.split(".")[-1]] = f"{src.name}.{key}"
+    return out
 
 
 def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
@@ -39,6 +60,20 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
     clients: set[asyncio.Queue[str]] = set()
     token = os.environ.get("KRC_TWIN_API_TOKEN") or None
     latest: dict[str, Any] = {}
+    hc = settings.health
+    store = TrendStore(hc.db, bucket_s=hc.trend_bucket_s, retention_days=hc.retention_days)
+    engine = HealthEngine(hc, bridge.joints, vibration_map(settings), sample_hz=settings.stream.rate_hz)
+    baseline_key = f"baseline:{bridge.profile.id}:{hc.window_s}"
+    engine.load_baseline(store.get(baseline_key))
+
+    def condition_tick() -> None:
+        t = time.time()
+        sample = bridge.numeric_sample()
+        store.add(t, sample)
+        for ev in engine.ingest(t, sample):
+            store.add_event(ev.t, ev.level, ev.scope, ev.feature, ev.message, ev.data)
+            if ev.scope == "system" and ev.message.startswith("baseline learned"):
+                store.put(baseline_key, engine.baseline_state())
 
     async def pump() -> None:
         period = 1.0 / settings.stream.rate_hz
@@ -52,6 +87,11 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
                 history.append(frame)
                 recorder.tick(frame)
                 snap["recording"] = recorder.status()
+                condition_tick()
+                st = engine.state()
+                snap["condition"] = {"learning": st["learning"], "baseline_done": st["baseline_done"],
+                                     "baseline_needed": st["baseline_needed"],
+                                     "levels": {k: v["level"] for k, v in st["scopes"].items()}}
                 latest.clear()
                 latest.update(snap)
                 msg = json.dumps(snap, default=str)
@@ -78,6 +118,7 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
                 await task
             if recorder.active:
                 recorder.stop(reason="server shutdown")
+            store.close()
             await bridge.stop()
 
     app = FastAPI(title="krc-twin", version="0.2.0", lifespan=lifespan,
@@ -86,6 +127,7 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"],
                        allow_headers=["Authorization", "Content-Type"])
     app.state.bridge, app.state.recorder, app.state.history = bridge, recorder, history
+    app.state.engine, app.state.store = engine, store
 
     def check(provided: str | None) -> None:
         if token and not (provided and secrets.compare_digest(provided, token)):
@@ -94,6 +136,8 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
     def auth(request: Request) -> None:
         h = request.headers.get("authorization", "")
         check(h[7:] if h.lower().startswith("bearer ") else None)
+
+    app.state.auth_dep = auth
 
     def current() -> dict[str, Any]:
         return dict(latest) if latest else bridge.snapshot()
@@ -169,6 +213,42 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
             "Content-Disposition": f'attachment; filename="{rid}-twin.csv"',
             "X-Frames-Kept": str(kept), "X-Frames-Dropped": str(dropped)})
 
+    # ---------------- condition monitoring ----------------
+
+    @app.get("/api/condition", dependencies=[Depends(auth)])
+    def condition() -> dict[str, Any]:
+        """Health per axis and controller, what the controller offers, and external sensor status."""
+        snap = current()
+        offered = {k: v for k, v in bridge.discovery.items()}
+        return {**engine.state(), "discovery": offered,
+                "vibration_configured": bool(vibration_map(settings)),
+                "external": snap.get("external", {}), "controller": snap.get("controller", {}),
+                "robot": snap.get("robot", {})}
+
+    @app.get("/api/condition/signals", dependencies=[Depends(auth)])
+    def trend_signals() -> dict[str, Any]:
+        return {"signals": store.signals(), "bucket_s": store.bucket_s}
+
+    @app.get("/api/condition/trend", dependencies=[Depends(auth)])
+    def trend(signal: str = Query(..., max_length=120), hours: float = Query(24, gt=0, le=24 * 365),
+              max_points: int = Query(500, ge=10, le=5000)) -> dict[str, Any]:
+        since = time.time() - hours * 3600
+        return {"signal": signal, "bucket_s": store.bucket_s, "points": store.series(signal, since, max_points=max_points)}
+
+    @app.get("/api/condition/events", dependencies=[Depends(auth)])
+    def events(hours: float = Query(24 * 7, gt=0, le=24 * 365), limit: int = Query(200, ge=1, le=2000)) -> dict[str, Any]:
+        return {"events": store.events(time.time() - hours * 3600, limit)}
+
+    @app.post("/api/condition/baseline/reset", dependencies=[Depends(auth)])
+    def reset_baseline() -> dict[str, Any]:
+        """Forget the learned healthy baseline (e.g. after maintenance or a program change) and relearn."""
+        nonlocal engine
+        store.delete(baseline_key)
+        engine = HealthEngine(hc, bridge.joints, vibration_map(settings), sample_hz=settings.stream.rate_hz)
+        app.state.engine = engine
+        store.add_event(time.time(), "info", "system", None, "baseline reset by user; relearning", {})
+        return engine.state()
+
     @app.websocket("/ws/state")
     async def ws_state(ws: WebSocket, token_q: str | None = Query(None, alias="token")) -> None:
         if token and not (token_q and secrets.compare_digest(token_q, token)):
@@ -189,7 +269,30 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
 
 
 def with_simulator(app: FastAPI, sim: Any) -> FastAPI:
-    """Wrap an app's lifespan so a simulated KRC starts before the bridge and stops after it."""
+    """Wrap an app's lifespan so a simulated KRC starts before the bridge and stops after it.
+
+    Also adds /api/sim/* routes that only exist in simulator mode: they change the in-process
+    simulation (e.g. inject gearbox wear), never a controller.
+    """
+    krc = getattr(sim, "krc", sim)
+    deps = [Depends(app.state.auth_dep)]
+
+    @app.get("/api/sim", dependencies=deps)
+    def sim_info() -> dict[str, Any]:
+        return {"simulated": True, "wear": [w.__dict__ for w in krc.model.wear], "sim_time_s": krc.model.s.t}
+
+    @app.post("/api/sim/wear", dependencies=deps)
+    def sim_wear(body: WearRequest) -> dict[str, Any]:
+        from .sim_model import Wear
+
+        krc.add_wear(Wear(kind=body.kind, axis=body.axis, ramp_s=body.ramp_s, severity=body.severity))
+        return sim_info()
+
+    @app.post("/api/sim/wear/clear", dependencies=deps)
+    def sim_wear_clear() -> dict[str, Any]:
+        krc.clear_wear()
+        return sim_info()
+
     inner = app.router.lifespan_context
 
     @contextlib.asynccontextmanager

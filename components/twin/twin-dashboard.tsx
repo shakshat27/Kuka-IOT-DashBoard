@@ -2,13 +2,15 @@
 
 import dynamic from "next/dynamic"
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { AlertTriangle, Lock } from "lucide-react"
+import { Activity, AlertTriangle, Box, Lock } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, toTwinRad, useTwinStream, type RobotProfile } from "@/lib/twin"
 import { ConnectionPanel, JointTable, LinkBadge } from "./panels"
 import { LiveChart } from "./live-chart"
 import { RecordingsPanel } from "./recordings-panel"
+import { HealthPanel } from "./health-panel"
 
 const TwinViewer = dynamic(() => import("./twin-viewer").then((m) => m.TwinViewer), { ssr: false })
 
@@ -43,6 +45,7 @@ export function TwinDashboard() {
           <Badge variant="outline" className="gap-1">
             <Lock className="h-3 w-3" /> read-only
           </Badge>
+          <HealthBadge snapshot={snapshot} />
           <LinkBadge snapshot={snapshot} status={status} stale={stale} />
         </div>
       </header>
@@ -63,6 +66,19 @@ export function TwinDashboard() {
           </div>
         )}
 
+        <Tabs defaultValue="twin">
+          <TabsList>
+            <TabsTrigger value="twin" className="gap-1">
+              <Box className="h-4 w-4" /> Twin
+            </TabsTrigger>
+            <TabsTrigger value="health" className="gap-1">
+              <Activity className="h-4 w-4" /> Health
+            </TabsTrigger>
+          </TabsList>
+          <TabsContent value="health" className="mt-4">
+            <HealthPanel joints={joints} />
+          </TabsContent>
+          <TabsContent value="twin" className="mt-4 space-y-4">
         <div className="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <Card className="overflow-hidden">
             <CardHeader className="flex flex-row items-center justify-between pb-2">
@@ -89,6 +105,8 @@ export function TwinDashboard() {
           <LiveChart history={history} joints={joints} />
           <RecordingsPanel snapshot={snapshot} canRecord={canRecord} onReplayPose={onReplayPose} />
         </div>
+          </TabsContent>
+        </Tabs>
       </main>
 
       <footer className="border-t py-2 text-center text-xs text-muted-foreground">
@@ -96,4 +114,21 @@ export function TwinDashboard() {
       </footer>
     </div>
   )
+}
+
+function HealthBadge({ snapshot }: { snapshot: any }) {
+  const c = snapshot?.condition
+  if (!c) return null
+  if (c.learning)
+    return (
+      <Badge variant="outline" className="gap-1">
+        <Activity className="h-3 w-3" /> learning {c.baseline_done}/{c.baseline_needed}
+      </Badge>
+    )
+  const levels = Object.entries((c.levels ?? {}) as Record<string, string>)
+  const alarm = levels.filter(([, l]) => l === "alarm").map(([k]) => k)
+  const watch = levels.filter(([, l]) => l === "watch").map(([k]) => k)
+  if (alarm.length) return <Badge className="gap-1 bg-red-600 hover:bg-red-600">ALARM {alarm.join(", ")}</Badge>
+  if (watch.length) return <Badge className="gap-1 bg-amber-500 hover:bg-amber-500">WATCH {watch.join(", ")}</Badge>
+  return <Badge className="gap-1 bg-emerald-600 hover:bg-emerald-600">healthy</Badge>
 }

@@ -24,7 +24,7 @@ async def test_values_flow_with_status_units_and_device_info(settings, sim):
         await wait_for(lambda: connected(b))
         snap = b.snapshot()
         assert snap["stale"] is False and snap["read_only"] is True
-        assert snap["device"]["model"]["value"] == "KR 6 R900 sixx (simulated)"
+        assert snap["device"]["model"]["value"] == "KR 16-2 on KR C5 (simulated)"
         assert snap["device"]["components"] == ["Controller", "Robot", "SafetyController", "PowerTrains"]
         assert snap["connection"]["namespaces"]["robot"]["index"] == 8
         for j in snap["joints"]:
@@ -99,8 +99,9 @@ async def test_server_loss_marks_stale_then_recovers(settings, sim):
         await sim.start()
         await wait_for(lambda: b.conn.sessions >= 2 and not b.stale, timeout=15)
         t_reconnect = time.time()
-        await wait_for(lambda: all(b.values[f"joint.A{n}.position"].received_at > t_reconnect
-                                   for n in range(1, 7)), timeout=5)
+        # values flow again on the new session (only moving axes notify: OPC UA reports changes)
+        await wait_for(lambda: any(b.values[f"joint.A{n}.position"].received_at > t_reconnect
+                                   for n in range(1, 7)), timeout=8)
     finally:
         await b.stop()
 

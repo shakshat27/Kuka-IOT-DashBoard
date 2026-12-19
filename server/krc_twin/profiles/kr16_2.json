@@ -1,0 +1,18 @@
+{
+  "id": "kr16_2",
+  "name": "KR 16-2",
+  "verified": false,
+  "source": "ROS-Industrial kuka_experimental, kuka_kr16_support/urdf/kr16_2_macro.xacro (melodic-devel): joint origins, axes, limits and max speeds copied verbatim.",
+  "note": "The robot was reported as a 'KR 16 R1400' (uncertain). No R1400 variant was found; the current KR 16 is the R1610 (1612 mm reach), whose geometry differs from this KR 16-2 model. Check the nameplate, then jog one axis at a time and compare signs and zeros before trusting the twin.",
+  "units": "metres, degrees",
+  "joints": [
+    { "name": "A1", "origin": [0.0,  0.0, 0.675],  "axis": [0, 0, -1], "limits_deg": [-185, 185], "max_speed_dps": 156, "sign": 1, "offset_deg": 0 },
+    { "name": "A2", "origin": [0.26, 0.0, 0.0],    "axis": [0, 1, 0],  "limits_deg": [-155, 35],  "max_speed_dps": 156, "sign": 1, "offset_deg": 0 },
+    { "name": "A3", "origin": [0.68, 0.0, 0.0],    "axis": [0, 1, 0],  "limits_deg": [-130, 154], "max_speed_dps": 156, "sign": 1, "offset_deg": 0 },
+    { "name": "A4", "origin": [0.67, 0.0, -0.035], "axis": [-1, 0, 0], "limits_deg": [-350, 350], "max_speed_dps": 330, "sign": 1, "offset_deg": 0 },
+    { "name": "A5", "origin": [0.0,  0.0, 0.0],    "axis": [0, 1, 0],  "limits_deg": [-130, 130], "max_speed_dps": 330, "sign": 1, "offset_deg": 0 },
+    { "name": "A6", "origin": [0.0,  0.0, 0.0],    "axis": [-1, 0, 0], "limits_deg": [-350, 350], "max_speed_dps": 615, "sign": 1, "offset_deg": 0 }
+  ],
+  "flange": [0.158, 0.0, 0.0],
+  "home_deg": [0, -90, 90, 0, 0, 0]
+}

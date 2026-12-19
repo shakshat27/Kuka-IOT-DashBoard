@@ -31,22 +31,47 @@ def _fakekrc(args: argparse.Namespace) -> None:
     asyncio.run(serve_forever(args.host, args.port, args.user, args.password, chaos=args.chaos))
 
 
+def demo_settings(config: str | None, opc_port: int, vib_port: int):
+    """Settings for the all-simulated demo: simulated vibration sensors and fast health windows."""
+    from .config import ExternalSignal, ExternalSource, NamespaceRef, load_settings
+    from .fakekrc import VIB_NS_URI
+    from .sim_model import VIBRATION_AXES
+
+    settings = load_settings(config)
+    settings.controller.endpoint = f"opc.tcp://127.0.0.1:{opc_port}"
+    signals = {}
+    for a in VIBRATION_AXES:
+        signals[f"A{a}.v_rms"] = ExternalSignal(node=f"{{vib}};s=A{a}Gearbox.v_rms", unit="mm/s", joint=f"A{a}")
+        signals[f"A{a}.a_peak"] = ExternalSignal(node=f"{{vib}};s=A{a}Gearbox.a_peak", unit="g", joint=f"A{a}")
+        signals[f"A{a}.kurtosis"] = ExternalSignal(node=f"{{vib}};s=A{a}Gearbox.kurtosis", joint=f"A{a}")
+    settings.external_sources = [ExternalSource(
+        name="vibration", endpoint=f"opc.tcp://127.0.0.1:{vib_port}", simulated=True,
+        namespaces={"vib": NamespaceRef(uri=VIB_NS_URI, fallback_index=2)}, signals=signals)]
+    # compressed time scales so a demo shows learning -> healthy -> wear within minutes
+    h = settings.health
+    h.window_s, h.baseline_windows, h.thermal_tau_s, h.trend_bucket_s = 10, 30, 100, 5
+    h.db = h.db.with_name("demo-condition.sqlite")
+    return settings
+
+
 def _demo(args: argparse.Namespace) -> None:
-    """Simulated controller + API in one process, wired together."""
+    """Simulated controller + simulated vibration sensors + API in one process."""
     import uvicorn
 
     from .api import create_app, with_simulator
-    from .config import load_settings
-    from .fakekrc import FakeKrc
+    from .fakekrc import FakeKrc, FakeVibrationSensor, SimRig
 
     os.environ.setdefault("KRC_OPCUA_USER", "OpcUaOperator")
     os.environ.setdefault("KRC_OPCUA_PASSWORD", "kuka")
-    settings = load_settings(args.config)
-    sim = FakeKrc(port=args.opc_port, username=os.environ["KRC_OPCUA_USER"],
+    settings = demo_settings(args.config, args.opc_port, args.vib_port)
+    if args.fresh and settings.health.db.exists():
+        settings.health.db.unlink()
+    krc = FakeKrc(port=args.opc_port, username=os.environ["KRC_OPCUA_USER"],
                   password=os.environ["KRC_OPCUA_PASSWORD"])
-    settings.controller.endpoint = sim.endpoint
-    app = with_simulator(create_app(settings), sim)
-    print(f"demo: simulated KRC on {sim.endpoint}, API on http://127.0.0.1:{args.port}")
+    rig = SimRig(krc, FakeVibrationSensor(krc.model, port=args.vib_port))
+    app = with_simulator(create_app(settings), rig)
+    print(f"demo: simulated KRC on {krc.endpoint}, simulated vibration sensors on port {args.vib_port}, "
+          f"API on http://127.0.0.1:{args.port}")
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level=args.log_level)
 
 
@@ -133,6 +158,8 @@ def main(argv: list[str] | None = None) -> None:
     d.add_argument("--config")
     d.add_argument("--port", type=int, default=8765)
     d.add_argument("--opc-port", type=int, default=4840)
+    d.add_argument("--vib-port", type=int, default=4841)
+    d.add_argument("--fresh", action="store_true", help="forget the demo's learned baseline and trends")
     d.set_defaults(fn=_demo)
 
     pr = sub.add_parser("probe", help="read-only survey of a controller's address space")

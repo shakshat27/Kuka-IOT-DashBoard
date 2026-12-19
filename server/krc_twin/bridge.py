@@ -1,18 +1,24 @@
-"""The OPC UA side: one persistent, read-only session to the controller.
+"""The OPC UA side: supervised, read-only sessions to the controller and to external sensors.
 
-Design points (each of these was a real flaw in the 2025 prototype):
+Design points (each of these was a real flaw in the 2025 prototype, or a trap found since):
 
-* One session for the life of the process, not one per HTTP request. Controllers have few
-  session slots and opening one every two seconds per browser tab exhausts them.
+* One session per server for the life of the process, not one per HTTP request. Controllers have
+  few session slots and opening one every two seconds per browser tab exhausts them.
 * Values arrive through a subscription (monitored items), not polling.
 * Every value keeps its OPC UA StatusCode and timestamps. A Bad value is shown as Bad, never
-  silently turned into ``None`` or a number.
+  silently turned into ``None`` or a number. Every signal has an expected type (number, bool,
+  string, datetime); a value of the wrong type is flagged, not coerced.
 * Liveness comes from a heartbeat read of the server clock. Robot values only change on motion,
   so "no new value for 3 s" means "robot is still", not "data is stale".
 * On any failure the session is torn down and rebuilt with exponential backoff and jitter, and
-  namespaces are resolved again (a controller reboot may renumber them).
+  namespaces and discovered signals are resolved again (a reboot may renumber them).
+* Signals are required (joint positions) or optional (everything from the OPC 40010 condition
+  model, which is optional in the spec). An optional signal the controller does not offer is
+  reported as "not offered", not as an error.
+* Optional signals are found by their standard BrowseName relative to the observed nodes, never
+  by guessed node ids.
 * Read-only: this module only connects, reads, browses and subscribes. There is no code path that
-  writes a value or calls a method on the controller; ``tests/test_readonly.py`` enforces that.
+  writes a value or calls a method; ``tests/test_units.py`` enforces that.
 """
 
 from __future__ import annotations
@@ -22,13 +28,15 @@ import logging
 import math
 import random
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
-from asyncua import Client, ua
+from asyncua import Client, Node, ua
 
-from .config import Settings
-from .nodemap import NodeMapError, ResolvedNodeMap, build_node_map, joint_names
+from .config import ExternalSource, Settings
+from .nodemap import NodeMapError, ResolvedNodeMap, build_node_map, expand, joint_names
 from .profile import RobotProfile, load_profile
 
 log = logging.getLogger(__name__)
@@ -38,6 +46,15 @@ SERVER_CURRENT_TIME = ua.NodeId(ua.ObjectIds.Server_ServerStatus_CurrentTime)
 # UNECE common codes used in OPC UA EUInformation.UnitId
 _UNIT_IDS = {17476: "deg", 4405297: "rad"}
 _UNIT_TEXT = {"°": "deg", "deg": "deg", "degree": "deg", "degrees": "deg", "rad": "rad", "radian": "rad"}
+
+
+@dataclass(frozen=True)
+class Sig:
+    key: str
+    node_id: str
+    type: str = "number"
+    unit: str | None = None
+    required: bool = False
 
 
 @dataclass
@@ -52,6 +69,9 @@ class SignalValue:
     def to_json(self) -> dict[str, Any]:
         return {"value": self.value, "good": self.good, "status": self.status,
                 "source_ts": self.source_ts, "received_at": self.received_at}
+
+
+NOT_OFFERED = "NotOffered"
 
 
 @dataclass
@@ -75,15 +95,42 @@ def _ts(dt: Any) -> float | None:
         return None
 
 
-def _plain(v: Any) -> Any:
+def _text(v: Any) -> Any:
     if isinstance(v, ua.LocalizedText):
         return v.Text
     if isinstance(v, ua.QualifiedName):
         return v.Name
-    if isinstance(v, (int, float, str, bool)) or v is None:
+    return v
+
+
+def coerce(kind: str, raw: Any) -> tuple[Any, str | None]:
+    """Return (value, problem). ``problem`` is None when ``raw`` matches the expected type."""
+    v = _text(raw)
+    if v is None:
+        return None, "NullValue"
+    if kind == "number":
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None, f"UnexpectedType:{type(raw).__name__}"
         if isinstance(v, float) and not math.isfinite(v):
-            return None
+            return None, "NotFinite"
+        return v, None
+    if kind == "bool":
+        return (v, None) if isinstance(v, bool) else (None, f"UnexpectedType:{type(raw).__name__}")
+    if kind == "string":
+        return (v, None) if isinstance(v, str) else (str(v), None)
+    if kind == "datetime":
+        return (v.timestamp(), None) if isinstance(v, datetime) else (None, f"UnexpectedType:{type(raw).__name__}")
+    return None, f"UnknownKind:{kind}"
+
+
+def _plain(v: Any) -> Any:
+    v = _text(v)
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, (int, float, str, bool)) or v is None:
         return v
+    if isinstance(v, datetime):
+        return v.timestamp()
     return str(v)
 
 
@@ -102,63 +149,75 @@ def classify_error(exc: BaseException) -> str:
 
 
 _HINTS = {
-    "auth": "authentication rejected: check the KRC_OPCUA_USER / KRC_OPCUA_PASSWORD environment variables",
-    "unreachable": "controller unreachable: check network, endpoint address and that the OPC UA option is running",
-    "timeout": "controller did not answer in time",
+    "auth": "authentication rejected: check the username / password environment variables",
+    "unreachable": "server unreachable: check network, endpoint address and that the OPC UA server is running",
+    "timeout": "server did not answer in time",
     "nodemap": "node map does not match this server: run `krc-twin probe` and fix the profile",
 }
 
 
 class _Handler:
-    def __init__(self, bridge: "KrcBridge") -> None:
-        self.bridge = bridge
+    def __init__(self, link: "OpcuaLink") -> None:
+        self.link = link
 
     def datachange_notification(self, node: Any, val: Any, data: Any) -> None:
-        dv = data.monitored_item.Value
-        self.bridge._on_value(node.nodeid.to_string(), dv)
+        self.link.on_value(node.nodeid.to_string(), data.monitored_item.Value)
 
     def status_change_notification(self, status: Any) -> None:
         code = getattr(status, "Status", None)
         if code is not None and not ua.StatusCode(code.value if hasattr(code, "value") else code).is_good():
-            log.warning("subscription status change: %s", code)
-            self.bridge._lost.set()
+            log.warning("[%s] subscription status change: %s", self.link.name, code)
+            self.link.lost.set()
 
 
-class KrcBridge:
-    def __init__(self, settings: Settings, profile: RobotProfile | None = None) -> None:
-        self.settings = settings
-        self.profile = profile or load_profile(settings.robot_profile)
-        self.joints = joint_names(settings.joints.count)
-        if [j.name for j in self.profile.joints] != self.joints:
-            raise ValueError(f"profile {self.profile.id} joints {[j.name for j in self.profile.joints]} "
-                             f"do not match controller joints {self.joints}")
-        self.conn = ConnectionInfo(endpoint=settings.controller.endpoint)
+@dataclass
+class LinkOptions:
+    endpoint: str
+    username: str | None = None
+    password: str | None = None
+    security: str = "None"
+    connect_timeout_s: float = 5.0
+    session_timeout_s: float = 30.0
+    sampling_interval_ms: float = 50
+    publishing_interval_ms: float = 100
+    heartbeat_interval_s: float = 1.0
+    stale_after_s: float = 3.0
+    reconnect_min_s: float = 0.5
+    reconnect_max_s: float = 30.0
+    credential_env: str = "the username / password environment variables"
+
+
+Plan = Callable[[Client], Awaitable[list[Sig]]]
+Convert = Callable[[Sig, Any], Any]
+
+
+class OpcuaLink:
+    """One supervised, read-only OPC UA session: connect -> plan -> subscribe -> heartbeat, forever."""
+
+    def __init__(self, name: str, opts: LinkOptions, plan: Plan, convert: Convert | None = None) -> None:
+        self.name = name
+        self.opts = opts
+        self.plan = plan
+        self.convert = convert
+        self.conn = ConnectionInfo(endpoint=opts.endpoint)
         self.values: dict[str, SignalValue] = {}
-        self.device: dict[str, Any] = {}
-        self.units: dict[str, str] = {}       # joint -> "deg"/"rad" (as delivered by the server)
-        self.unit_source: dict[str, str] = {}  # joint -> "server" | "default"
-        self.node_map: ResolvedNodeMap | None = None
-        self._by_node: dict[str, str] = {}
-        self._lost = asyncio.Event()
+        self.signals: dict[str, Sig] = {}
+        self._by_node: dict[str, Sig] = {}
+        self.lost = asyncio.Event()
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._client: Client | None = None
-        self.seq = 0
-        for name in self.joints:
-            self.values[f"joint.{name}.position"] = SignalValue()
-            if settings.joints.motor_temperature:
-                self.values[f"joint.{name}.motor_temperature"] = SignalValue()
 
     # ---------------- lifecycle ----------------
 
     async def start(self) -> None:
         if self._task is None:
             self._stop.clear()
-            self._task = asyncio.create_task(self._supervise(), name="krc-bridge")
+            self._task = asyncio.create_task(self._supervise(), name=f"opcua-{self.name}")
 
     async def stop(self) -> None:
         self._stop.set()
-        self._lost.set()
+        self.lost.set()
         if self._task:
             self._task.cancel()
             try:
@@ -170,8 +229,8 @@ class KrcBridge:
         self.conn.state = "stopped"
 
     async def _supervise(self) -> None:
-        c = self.settings.controller
-        delay = c.reconnect_min_s
+        o = self.opts
+        delay = o.reconnect_min_s
         while not self._stop.is_set():
             self.conn.attempts += 1
             self.conn.state = "connecting"
@@ -184,15 +243,16 @@ class KrcBridge:
             except Exception as exc:  # noqa: BLE001 - every failure must lead to a reconnect
                 kind = classify_error(exc)
                 self.conn.last_error_kind = kind
-                self.conn.last_error = f"{_HINTS.get(kind, 'error')}: {type(exc).__name__}: {exc}"
-                log.warning("session ended: %s", self.conn.last_error)
+                hint = _HINTS.get(kind, "error").replace("the username / password environment variables", o.credential_env)
+                self.conn.last_error = f"{hint}: {type(exc).__name__}: {exc}"
+                log.warning("[%s] session ended: %s", self.name, self.conn.last_error)
             finally:
                 await self._teardown()
                 self.conn.connected_since = None
             if self._stop.is_set():
                 break
             if time.monotonic() - started > 10:   # a session that held for a while resets the backoff
-                delay = c.reconnect_min_s
+                delay = o.reconnect_min_s
             wait = delay * (0.8 + 0.4 * random.random())
             self.conn.state = "backoff"
             self.conn.next_retry_in_s = round(wait, 2)
@@ -200,7 +260,7 @@ class KrcBridge:
                 await asyncio.wait_for(self._stop.wait(), timeout=wait)
             except asyncio.TimeoutError:
                 pass
-            delay = min(delay * 2, c.reconnect_max_s)
+            delay = min(delay * 2, o.reconnect_max_s)
 
     async def _teardown(self) -> None:
         client, self._client = self._client, None
@@ -215,77 +275,341 @@ class KrcBridge:
         if self.conn.state == "connected":
             self.conn.state = "connecting"
 
-    # ---------------- one session ----------------
-
     def _make_client(self) -> Client:
-        c = self.settings.controller
-        client = Client(c.endpoint, timeout=c.connect_timeout_s)
-        client.session_timeout = int(c.session_timeout_s * 1000)
+        o = self.opts
+        client = Client(o.endpoint, timeout=o.connect_timeout_s)
+        client.session_timeout = int(o.session_timeout_s * 1000)
         client.name = "krc-twin (read-only)"
-        if c.username:
-            client.set_user(c.username)
-        if c.password:
-            client.set_password(c.password)
+        if o.username:
+            client.set_user(o.username)
+        if o.password:
+            client.set_password(o.password)
         return client
 
     async def _session(self) -> None:
-        c = self.settings.controller
-        self._lost.clear()
+        o = self.opts
+        self.lost.clear()
         client = self._make_client()
         self._client = client
-        if c.security and c.security != "None":
-            await client.set_security_string(c.security)
-        await asyncio.wait_for(client.connect(), timeout=c.connect_timeout_s * 2)
+        if o.security and o.security != "None":
+            await client.set_security_string(o.security)
+        await asyncio.wait_for(client.connect(), timeout=o.connect_timeout_s * 2)
 
-        ns_array = await client.get_namespace_array()
-        nm = build_node_map(self.settings, ns_array)
-        self.node_map = nm
-        self.conn.namespaces = {
-            name: {"index": nm.namespace_indices[name], "resolved_by": nm.resolution[name],
-                   "uri": ns_array[nm.namespace_indices[name]]}
-            for name in nm.namespace_indices
-        }
-        self._by_node = {s.node_id: s.key for s in nm.subscribed}
-
-        await self._read_static(client, nm)
-        await self._read_units(client, nm)
+        sigs = await self.plan(client)
+        self.signals = {s.key: s for s in sigs}
+        self._by_node = {s.node_id: s for s in sigs}
 
         sub = await client.create_subscription(
             ua.CreateSubscriptionParameters(
-                RequestedPublishingInterval=c.publishing_interval_ms,
-                RequestedLifetimeCount=max(30, int(c.stale_after_s * 1000 / c.publishing_interval_ms) * 3),
-                RequestedMaxKeepAliveCount=max(3, int(c.heartbeat_interval_s * 1000 / c.publishing_interval_ms)),
+                RequestedPublishingInterval=o.publishing_interval_ms,
+                RequestedLifetimeCount=max(30, int(o.stale_after_s * 1000 / o.publishing_interval_ms) * 3),
+                RequestedMaxKeepAliveCount=max(3, int(o.heartbeat_interval_s * 1000 / o.publishing_interval_ms)),
                 MaxNotificationsPerPublish=0, PublishingEnabled=True, Priority=0),
             _Handler(self))
-        nodes = [client.get_node(s.node_id) for s in nm.subscribed]
-        results = await sub.subscribe_data_change(nodes, sampling_interval=c.sampling_interval_ms)
-        failed = 0
-        for spec, res in zip(nm.subscribed, results):
-            if isinstance(res, ua.StatusCode):
-                failed += 1
-                self.values[spec.key] = SignalValue(good=False, status=f"SubscribeFailed:{res.name}",
-                                                    received_at=time.time())
-        if failed == len(nm.subscribed):
-            raise NodeMapError("no monitored item could be created; node ids do not exist on this server")
+        failed_required = failed_optional = 0
+        if sigs:
+            results = await sub.subscribe_data_change([client.get_node(s.node_id) for s in sigs],
+                                                      sampling_interval=o.sampling_interval_ms)
+            for s, res in zip(sigs, results):
+                if isinstance(res, ua.StatusCode):
+                    self.values[s.key] = SignalValue(good=False, status=f"SubscribeFailed:{res.name}",
+                                                     received_at=time.time())
+                    if s.required:
+                        failed_required += 1
+                    else:
+                        failed_optional += 1
+        required = [s for s in sigs if s.required]
+        if required and failed_required == len(required):
+            raise NodeMapError("no required monitored item could be created; node ids do not exist on this server")
 
         self.conn.state = "connected"
         self.conn.sessions += 1
         self.conn.connected_since = time.time()
         self.conn.last_alive = time.time()
-        self.conn.last_error = None if failed == 0 else f"{failed} signal(s) could not be subscribed"
-        self.conn.last_error_kind = None if failed == 0 else "nodemap"
-        log.info("connected to %s (namespaces %s)", c.endpoint, self.conn.namespaces)
+        if failed_required:
+            self.conn.last_error, self.conn.last_error_kind = f"{failed_required} required signal(s) could not be subscribed", "nodemap"
+        else:
+            self.conn.last_error = self.conn.last_error_kind = None
+        log.info("[%s] connected to %s: %d signals (%d optional failed)", self.name, o.endpoint, len(sigs), failed_optional)
 
         server_time = client.get_node(SERVER_CURRENT_TIME)
         while not self._stop.is_set():
             try:
-                await asyncio.wait_for(self._lost.wait(), timeout=c.heartbeat_interval_s)
+                await asyncio.wait_for(self.lost.wait(), timeout=o.heartbeat_interval_s)
             except asyncio.TimeoutError:
                 pass
-            if self._lost.is_set():
+            if self.lost.is_set():
                 raise ConnectionError("subscription reported connection loss")
-            await asyncio.wait_for(server_time.read_value(), timeout=c.heartbeat_interval_s * 2)
+            # a slow answer is not a dead link: allow the connect timeout before giving up
+            await asyncio.wait_for(server_time.read_value(),
+                                   timeout=max(o.heartbeat_interval_s * 2, o.connect_timeout_s))
             self.conn.last_alive = time.time()
+
+    # ---------------- data path ----------------
+
+    def on_value(self, node_id: str, dv: ua.DataValue) -> None:
+        sig = self._by_node.get(node_id)
+        if sig is None:
+            return
+        now = time.time()
+        code = dv.StatusCode if dv.StatusCode is not None else ua.StatusCode()
+        raw = dv.Value.Value if dv.Value is not None else None
+        val, problem = coerce(sig.type, raw)
+        if problem is None and self.convert:
+            val = self.convert(sig, val)
+        if problem is not None:
+            good, status, val = False, (code.name if not code.is_good() else problem), None
+        else:
+            good, status = code.is_good(), code.name
+        self.values[sig.key] = SignalValue(value=val, good=good, status=status,
+                                           source_ts=_ts(dv.SourceTimestamp), server_ts=_ts(dv.ServerTimestamp),
+                                           received_at=now)
+        self.conn.last_alive = now
+
+    @property
+    def stale(self) -> bool:
+        if self.conn.state != "connected" or self.conn.last_alive is None:
+            return True
+        return time.time() - self.conn.last_alive > self.opts.stale_after_s
+
+    def conn_json(self) -> dict[str, Any]:
+        c, now = self.conn, time.time()
+        return {"state": c.state, "endpoint": c.endpoint, "connected_since": c.connected_since,
+                "alive_age_s": round(now - c.last_alive, 3) if c.last_alive else None,
+                "last_error": c.last_error, "last_error_kind": c.last_error_kind,
+                "attempts": c.attempts, "sessions": c.sessions, "next_retry_in_s": c.next_retry_in_s,
+                "namespaces": c.namespaces}
+
+
+# ---------------- discovery helpers (browse only) ----------------
+
+async def _children_by_name(node: Node) -> dict[str, Node]:
+    out: dict[str, Node] = {}
+    for child in await node.get_children():
+        try:
+            out.setdefault((await child.read_browse_name()).Name, child)
+        except Exception:
+            continue
+    return out
+
+
+async def _is_variable(node: Node) -> bool:
+    try:
+        return await node.read_node_class() == ua.NodeClass.Variable
+    except Exception:
+        return False
+
+
+async def _search(root: Node, names: set[str], depth: int, max_nodes: int = 3000) -> dict[str, list[Node]]:
+    """Breadth-first search below ``root`` for Variables with the given BrowseNames."""
+    found: dict[str, list[Node]] = {n: [] for n in names}
+    frontier, seen, visited = [root], {root.nodeid.to_string()}, 0
+    for _ in range(depth):
+        nxt: list[Node] = []
+        for node in frontier:
+            try:
+                kids = await node.get_children()
+            except Exception:
+                continue
+            for k in kids:
+                key = k.nodeid.to_string()
+                if key in seen:
+                    continue
+                seen.add(key)
+                visited += 1
+                if visited > max_nodes:
+                    return found
+                try:
+                    name = (await k.read_browse_name()).Name
+                except Exception:
+                    continue
+                if name in found and await _is_variable(k):
+                    found[name].append(k)
+                nxt.append(k)
+        frontier = nxt
+    return found
+
+
+def _resolve_ns(namespaces: dict, server_namespaces: list[str]) -> dict[str, int]:
+    out = {}
+    for name, ref in namespaces.items():
+        if ref.uri and ref.uri in server_namespaces:
+            out[name] = server_namespaces.index(ref.uri)
+        elif ref.fallback_index < len(server_namespaces):
+            out[name] = ref.fallback_index
+        else:
+            raise NodeMapError(f"namespace {name!r} not found on server")
+    return out
+
+
+class KrcBridge:
+    """The controller link (joints, device info, OPC 40010 condition data) plus external sensor links."""
+
+    def __init__(self, settings: Settings, profile: RobotProfile | None = None) -> None:
+        self.settings = settings
+        self.profile = profile or load_profile(settings.robot_profile)
+        self.joints = joint_names(settings.joints.count)
+        if [j.name for j in self.profile.joints] != self.joints:
+            raise ValueError(f"profile {self.profile.id} joints {[j.name for j in self.profile.joints]} "
+                             f"do not match controller joints {self.joints}")
+        c = settings.controller
+        self.link = OpcuaLink("controller", LinkOptions(
+            endpoint=c.endpoint, username=c.username, password=c.password, security=c.security,
+            connect_timeout_s=c.connect_timeout_s, session_timeout_s=c.session_timeout_s,
+            sampling_interval_ms=c.sampling_interval_ms, publishing_interval_ms=c.publishing_interval_ms,
+            heartbeat_interval_s=c.heartbeat_interval_s, stale_after_s=c.stale_after_s,
+            reconnect_min_s=c.reconnect_min_s, reconnect_max_s=c.reconnect_max_s,
+            credential_env=f"the {c.username_env} / {c.password_env} environment variables"),
+            plan=self._plan, convert=self._convert)
+        self.externals: list[tuple[ExternalSource, OpcuaLink]] = []
+        for src in settings.external_sources:
+            self.add_external(src)
+        self.device: dict[str, Any] = {}
+        self.units: dict[str, str] = {}
+        self.unit_source: dict[str, str] = {}
+        self.discovery: dict[str, str] = {}
+        self.node_map: ResolvedNodeMap | None = None
+        self.seq = 0
+        for name in self.joints:
+            self.values[f"joint.{name}.position"] = SignalValue()
+            if settings.joints.motor_temperature:
+                self.values[f"joint.{name}.motor_temperature"] = SignalValue()
+
+    def add_external(self, src: ExternalSource) -> OpcuaLink:
+        async def plan(client: Client, src: ExternalSource = src) -> list[Sig]:
+            ns = _resolve_ns(src.namespaces, await client.get_namespace_array())
+            sigs = []
+            for key, s in src.signals.items():
+                node = expand(s.node, ns)
+                sigs.append(Sig(f"{src.name}.{key}", node, s.type, s.unit, required=False))
+            return sigs
+
+        link = OpcuaLink(src.name, LinkOptions(
+            endpoint=src.endpoint, username=src.username, password=src.password,
+            connect_timeout_s=src.connect_timeout_s, heartbeat_interval_s=src.heartbeat_interval_s,
+            stale_after_s=src.stale_after_s, publishing_interval_ms=src.publishing_interval_ms,
+            sampling_interval_ms=src.publishing_interval_ms), plan=plan)
+        self.externals.append((src, link))
+        return link
+
+    # convenience views used throughout (and by tests)
+    @property
+    def values(self) -> dict[str, SignalValue]:
+        return self.link.values
+
+    @property
+    def conn(self) -> ConnectionInfo:
+        return self.link.conn
+
+    @property
+    def stale(self) -> bool:
+        return self.link.stale
+
+    def _on_value(self, node_id: str, dv: ua.DataValue) -> None:
+        self.link.on_value(node_id, dv)
+
+    async def start(self) -> None:
+        await self.link.start()
+        for _, link in self.externals:
+            await link.start()
+
+    async def stop(self) -> None:
+        for _, link in self.externals:
+            await link.stop()
+        await self.link.stop()
+
+    def _convert(self, sig: Sig, val: Any) -> Any:
+        if sig.key.endswith(".position") and sig.key.startswith("joint.") and isinstance(val, (int, float)):
+            if self.units.get(sig.key.split(".")[1]) == "rad":
+                return math.degrees(val)
+        return val
+
+    # ---------------- planning a controller session ----------------
+
+    async def _plan(self, client: Client) -> list[Sig]:
+        ns_array = await client.get_namespace_array()
+        nm = build_node_map(self.settings, ns_array)
+        self.node_map = nm
+        self.link.conn.namespaces = {
+            name: {"index": nm.namespace_indices[name], "resolved_by": nm.resolution[name],
+                   "uri": ns_array[nm.namespace_indices[name]]}
+            for name in nm.namespace_indices
+        }
+        await self._read_static(client, nm)
+        await self._read_units(client, nm)
+        sigs = [Sig(s.key, s.node_id, "number", "deg" if s.quantity == "position" else "degC",
+                    required=s.quantity == "position") for s in nm.subscribed]
+        try:
+            sigs += await asyncio.wait_for(self._discover(client, nm), timeout=60)
+        except Exception as exc:  # discovery is best-effort: never lose the required signals over it
+            log.warning("condition discovery failed: %s", exc)
+            self.discovery["_error"] = f"{type(exc).__name__}: {exc}"
+        return sigs
+
+    async def _discover(self, client: Client, nm: ResolvedNodeMap) -> list[Sig]:
+        cond = self.settings.condition
+        sigs: list[Sig] = []
+        disc: dict[str, str] = {}
+
+        def offer(key: str, node: Node | None, spec, note: str = "") -> None:  # noqa: ANN001
+            if node is None:
+                disc[key] = note or "not offered"
+                self.values[key] = SignalValue(status=NOT_OFFERED)
+            else:
+                disc[key] = node.nodeid.to_string()
+                sigs.append(Sig(key, node.nodeid.to_string(), spec.type, spec.unit))
+
+        async def siblings(anchor_id: str) -> dict[str, Node]:
+            try:
+                parent = await client.get_node(anchor_id).get_parent()
+                return await _children_by_name(parent) if parent is not None else {}
+            except Exception:
+                return {}
+
+        for name in self.joints:
+            if cond.axis:
+                sib = await siblings(nm.signals[f"joint.{name}.position"].node_id)
+                for key, spec in cond.axis.items():
+                    node = sib.get(spec.browse_name)
+                    offer(f"joint.{name}.{key}", node if node is not None and await _is_variable(node) else None, spec)
+            temp = nm.signals.get(f"joint.{name}.motor_temperature")
+            if cond.motor and temp:
+                sib = await siblings(temp.node_id)
+                for key, spec in cond.motor.items():
+                    node = sib.get(spec.browse_name)
+                    offer(f"joint.{name}.{key}", node if node is not None and await _is_variable(node) else None, spec)
+
+        if cond.motion_device:
+            robot_ps: dict[str, Node] = {}
+            try:  # ActualPosition -> ParameterSet -> axis -> Axes -> motion device
+                node = client.get_node(nm.signals[f"joint.{self.joints[0]}.position"].node_id)
+                for _ in range(4):
+                    node = await node.get_parent()
+                    if node is None:
+                        break
+                if node is not None:
+                    ps = (await _children_by_name(node)).get("ParameterSet")
+                    robot_ps = await _children_by_name(ps) if ps is not None else {}
+            except Exception as exc:
+                log.info("motion device ParameterSet not found: %s", exc)
+            for key, spec in cond.motion_device.items():
+                n = robot_ps.get(spec.browse_name)
+                offer(f"robot.{key}", n if n is not None and await _is_variable(n) else None, spec)
+
+        if cond.controller:
+            found: dict[str, list[Node]] = {}
+            if nm.components_folder:
+                found = await _search(client.get_node(nm.components_folder),
+                                      {s.browse_name for s in cond.controller.values()}, cond.search_depth)
+            for key, spec in cond.controller.items():
+                hits = found.get(spec.browse_name, [])
+                if len(hits) == 1:
+                    offer(f"controller.{key}", hits[0], spec)
+                else:
+                    offer(f"controller.{key}", None, spec,
+                          "not offered" if not hits else f"ambiguous: {len(hits)} nodes named {spec.browse_name}")
+        self.discovery = disc
+        return sigs
 
     async def _read_static(self, client: Client, nm: ResolvedNodeMap) -> None:
         dev: dict[str, Any] = {}
@@ -324,38 +648,7 @@ class KrcBridge:
                 log.debug("no EngineeringUnits for %s: %s", spec.node_id, exc)
             self.units[name], self.unit_source[name] = unit, source
 
-    # ---------------- data path ----------------
-
-    def _on_value(self, node_id: str, dv: ua.DataValue) -> None:
-        key = self._by_node.get(node_id)
-        if key is None:
-            return
-        now = time.time()
-        code = dv.StatusCode if dv.StatusCode is not None else ua.StatusCode()
-        raw = dv.Value.Value if dv.Value is not None else None
-        val = _plain(raw)
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            # A numeric signal that is not a number is never Good, whatever the StatusCode says.
-            good = False
-            status = code.name if not code.is_good() else f"UnexpectedType:{type(raw).__name__}"
-            val = None
-        else:
-            good = code.is_good()
-            status = code.name
-            if key.endswith(".position") and self.units.get(key.split(".")[1]) == "rad":
-                val = math.degrees(val)
-        self.values[key] = SignalValue(value=val, good=good, status=status,
-                                       source_ts=_ts(dv.SourceTimestamp), server_ts=_ts(dv.ServerTimestamp),
-                                       received_at=now)
-        self.conn.last_alive = now
-
     # ---------------- views ----------------
-
-    @property
-    def stale(self) -> bool:
-        if self.conn.state != "connected" or self.conn.last_alive is None:
-            return True
-        return time.time() - self.conn.last_alive > self.settings.controller.stale_after_s
 
     def positions_deg(self) -> list[float | None]:
         out = []
@@ -364,38 +657,65 @@ class KrcBridge:
             out.append(v.value if v.good else None)
         return out
 
+    def _sig_json(self, values: dict[str, SignalValue], key: str, unit: str | None) -> dict[str, Any]:
+        v = values.get(key) or SignalValue()
+        return {**v.to_json(), "unit": unit}
+
+    def numeric_sample(self) -> dict[str, float]:
+        """All Good numeric values right now, flat (for trend storage and the health engine)."""
+        out: dict[str, float] = {}
+        if not self.stale:
+            for k, v in self.values.items():
+                if (v.good and isinstance(v.value, (int, float)) and not isinstance(v.value, bool)
+                        and not k.endswith("start_up_time")):   # a timestamp, not a trend
+                    out[k] = float(v.value)
+        for src, link in self.externals:
+            if link.stale:
+                continue
+            for k, v in link.values.items():
+                if v.good and isinstance(v.value, (int, float)) and not isinstance(v.value, bool):
+                    out[k] = float(v.value)
+        return out
+
     def snapshot(self) -> dict[str, Any]:
         self.seq += 1
         now = time.time()
-        stale = self.stale
+        cond = self.settings.condition
         joints = []
         for jc in self.profile.joints:
             pos = self.values[f"joint.{jc.name}.position"]
             temp = self.values.get(f"joint.{jc.name}.motor_temperature")
             deg = pos.value if pos.good else None
+            condition = {key: self._sig_json(self.values, f"joint.{jc.name}.{key}", spec.unit)
+                         for key, spec in {**cond.axis, **cond.motor}.items()}
             joints.append({
                 "name": jc.name,
                 "position_deg": pos.to_json(),
                 "twin_rad": jc.to_twin_rad(deg) if deg is not None else None,
                 "within_limits": jc.within_limits(deg) if deg is not None else None,
                 "limits_deg": list(jc.limits_deg),
+                "max_speed_dps": jc.max_speed_dps,
                 "unit_from": self.unit_source.get(jc.name, "default"),
                 "motor_temperature_c": temp.to_json() if temp else None,
+                "condition": condition,
             })
-        c = self.conn
+        external = {}
+        for src, link in self.externals:
+            external[src.name] = {
+                "simulated": src.simulated, "stale": link.stale, "connection": link.conn_json(),
+                "signals": {k: {**self._sig_json(link.values, f"{src.name}.{k}", s.unit), "joint": s.joint}
+                            for k, s in src.signals.items()},
+            }
         return {
             "seq": self.seq,
             "t": now,
-            "stale": stale,
+            "stale": self.stale,
             "read_only": True,
-            "connection": {
-                "state": c.state, "endpoint": c.endpoint, "connected_since": c.connected_since,
-                "alive_age_s": round(now - c.last_alive, 3) if c.last_alive else None,
-                "last_error": c.last_error, "last_error_kind": c.last_error_kind,
-                "attempts": c.attempts, "sessions": c.sessions, "next_retry_in_s": c.next_retry_in_s,
-                "namespaces": c.namespaces,
-            },
+            "connection": {**self.link.conn_json(), "discovery": self.discovery},
             "device": self.device,
             "profile": {"id": self.profile.id, "name": self.profile.name, "verified": self.profile.verified},
             "joints": joints,
+            "robot": {k: self._sig_json(self.values, f"robot.{k}", s.unit) for k, s in cond.motion_device.items()},
+            "controller": {k: self._sig_json(self.values, f"controller.{k}", s.unit) for k, s in cond.controller.items()},
+            "external": external,
         }

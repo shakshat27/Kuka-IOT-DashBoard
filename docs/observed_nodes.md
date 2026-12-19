@@ -1,6 +1,7 @@
 # Node IDs observed on real hardware
 
-These node IDs were read from a real KUKA controller (KRC, KUKA.OPC UA option) in June 2025
+These node IDs were read from a real KUKA controller (a KR C4 or KR C5, not recorded; robot
+remembered as a KR 16) in June 2025
 by the original `opc_server.py` prototype. They are the **only** hardware-verified facts in this
 project. Do not "correct" them from documentation or memory: if a controller disagrees, add a
 new profile in `server/config/` instead of editing these.
@@ -33,3 +34,10 @@ Endpoint used: `opc.tcp://172.30.0.10:4840`, username auth (`OpcUaOperator` user
 - Engineering units of `ActualPosition` (assumed degrees, which is KUKA's convention for axes
   A1–A6) were not read from the server.
 - The prototype also tried `get_node("")` for uptime. That is not a valid node id and was dropped.
+
+## Not observed
+
+Speed, acceleration, effective load rate, brake state, controller data (cabinet temperature, fans,
+energy, power-on time) and safety states were **not** read on hardware. krc-twin looks them up by
+their OPC 40010-1 BrowseName relative to the nodes above, and reports any it can't find as
+"not offered".

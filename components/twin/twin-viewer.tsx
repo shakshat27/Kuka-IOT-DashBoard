@@ -21,6 +21,12 @@ function linkBetween(from: THREE.Vector3, to: THREE.Vector3, radius: number, mat
   return mesh
 }
 
+/** Rough size of the arm (sum of link offsets) relative to a ~0.9 m robot, for drawing thickness and camera. */
+function robotScale(profile: RobotProfile): number {
+  const len = [...profile.joints.map((j) => j.origin), profile.flange].reduce((a, o) => a + Math.hypot(...o), 0)
+  return Math.max(0.6, Math.min(3, len / 1.0))
+}
+
 /** Build the kinematic chain straight from the profile, so the twin always matches the server's FK. */
 function buildArm(profile: RobotProfile, color: number, opacity = 1): Arm {
   const materials: THREE.MeshStandardMaterial[] = []
@@ -39,6 +45,7 @@ function buildArm(profile: RobotProfile, color: number, opacity = 1): Arm {
 
   const joints: THREE.Group[] = []
   let parent: THREE.Object3D = root
+  const scale = robotScale(profile)
   profile.joints.forEach((j, i) => {
     const mount = new THREE.Group()
     mount.position.set(...j.origin)
@@ -48,16 +55,17 @@ function buildArm(profile: RobotProfile, color: number, opacity = 1): Arm {
     mount.add(rot)
     joints.push(rot)
 
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.07, 24), jointMat)
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.045 * scale, 0.045 * scale, 0.07 * scale, 24), jointMat)
     hub.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), rot.userData.axis)
     rot.add(hub)
 
     const next = i + 1 < profile.joints.length ? profile.joints[i + 1].origin : profile.flange
-    const link = linkBetween(new THREE.Vector3(), new THREE.Vector3(...next), i < 3 ? 0.035 : 0.025, linkMat)
+    const link = linkBetween(new THREE.Vector3(), new THREE.Vector3(...next), (i < 3 ? 0.035 : 0.025) * scale, linkMat)
     if (link) rot.add(link)
     if (i === 0) {
-      const column = linkBetween(new THREE.Vector3(0, 0, 0.06), new THREE.Vector3(0, 0, 0), 0.06, linkMat)
-      if (column) rot.add(column)
+      // base column from the floor up to A1 (tall on a KR 16, zero-height on a KR 6)
+      const column = linkBetween(new THREE.Vector3(0, 0, 0.06), new THREE.Vector3(...j.origin), 0.06 * scale, linkMat)
+      if (column) root.add(column)
     }
     parent = rot
   })
@@ -103,16 +111,17 @@ export function TwinViewer({
     const scene = new THREE.Scene()
     const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 50)
     camera.up.set(0, 0, 1) // the robot (and OPC UA world) is Z-up
-    camera.position.set(1.6, -1.4, 1.2)
+    const sc = robotScale(profile)
+    camera.position.set(1.6 * sc, -1.4 * sc, 1.2 * sc)
     const controls = new OrbitControls(camera, renderer.domElement)
-    controls.target.set(0.2, 0, 0.45)
+    controls.target.set(0.2 * sc, 0, 0.5 * sc)
     controls.enableDamping = true
 
     scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.6))
     const sun = new THREE.DirectionalLight(0xffffff, 1.8)
     sun.position.set(2, -2, 3)
     scene.add(sun)
-    const grid = new THREE.GridHelper(2, 20, 0x888888, 0x444444)
+    const grid = new THREE.GridHelper(2 * Math.ceil(sc), 8 * Math.ceil(sc), 0x888888, 0x444444)
     grid.rotation.x = Math.PI / 2
     scene.add(grid)
     scene.add(new THREE.AxesHelper(0.2))

@@ -19,6 +19,7 @@ class JointCal:
     limits_deg: tuple[float, float]
     sign: float = 1.0
     offset_deg: float = 0.0
+    max_speed_dps: float | None = None
 
     def to_twin_rad(self, controller_deg: float) -> float:
         """Controller axis value (deg) -> twin joint angle (rad) in this profile's convention."""
@@ -71,7 +72,8 @@ def load_profile(profile_id: str) -> RobotProfile:
         joints.append(JointCal(
             name=j["name"], origin=tuple(float(v) for v in j["origin"]),
             axis=tuple(a / norm for a in axis), limits_deg=(float(lo), float(hi)),
-            sign=float(j.get("sign", 1)), offset_deg=float(j.get("offset_deg", 0))))
+            sign=float(j.get("sign", 1)), offset_deg=float(j.get("offset_deg", 0)),
+            max_speed_dps=float(j["max_speed_dps"]) if j.get("max_speed_dps") else None))
     return RobotProfile(
         id=raw["id"], name=raw["name"], verified=bool(raw.get("verified", False)),
         note=raw.get("note", ""), joints=tuple(joints),

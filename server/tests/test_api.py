@@ -35,7 +35,7 @@ def test_health_state_profile_history(app):
         s = c.get("/api/state").json()
         assert len(s["joints"]) == 6 and s["stale"] is False
         p = c.get("/api/profile").json()
-        assert p["id"] == "kr6_r900_sixx" and p["verified"] is False
+        assert p["id"] == "kr16_2" and p["verified"] is False
         assert len(p["home_points"]) == 7
         time.sleep(0.5)
         h = c.get("/api/history", params={"seconds": 10}).json()

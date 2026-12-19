@@ -31,6 +31,7 @@ server/.venv/
 *.egg-info/
 .pytest_cache/
 server/recordings/
+server/data/
 
 # not part of this project
 cropkrits.py
