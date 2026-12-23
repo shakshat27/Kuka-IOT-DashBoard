@@ -8,10 +8,13 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { api } from "@/lib/twin"
 
-type Feature = { level: string; score: number | null; value: number | null; expected: number | null; learned: boolean }
-type Scope = { level: string; features: Record<string, Feature>; hard_limits?: string[] }
+type Feature = { level: string; state: string; score: number | null; value: number | null; expected: number | null; learned: boolean }
+type Scope = { level: string; judged: number; judgeable: number; features: Record<string, Feature>; hard_limits?: string[] }
 type Sig = { value: any; good: boolean; status: string; unit: string | null; joint?: string | null }
 type Condition = {
+  stale: boolean
+  storage_error: string | null
+  baseline_wait: string | null
   learning: boolean
   baseline_done: number
   baseline_needed: number
@@ -34,6 +37,18 @@ const LEVEL_STYLE: Record<string, string> = {
   info: "bg-sky-600 hover:bg-sky-600",
 }
 
+// why a feature has no score right now
+const STATE_LABEL: Record<string, string> = {
+  learning: "learning",
+  warming_up: "building history",
+  not_comparable: "outside learned range",
+  no_data: "no data",
+  no_baseline: "no baseline",
+}
+
+// OPC 40010-1 OperationalModeEnumeration
+const OPERATIONAL_MODE = ["other", "manual, reduced speed (T1)", "manual, high speed (T2)", "automatic", "automatic external"]
+
 const FEATURE_LABEL: Record<string, string> = {
   motor_temperature: "Motor temp vs load",
   effective_load_rate: "Effective load vs speed",
@@ -51,16 +66,49 @@ function fmt(v: unknown, d = 2) {
 }
 
 function LevelBadge({ level }: { level: string }) {
-  return <Badge className={`${LEVEL_STYLE[level] ?? ""} uppercase`}>{level}</Badge>
+  const style = LEVEL_STYLE[level]
+  return (
+    <Badge variant={style ? "default" : "outline"} className={`${style ?? ""} uppercase`}>
+      {level}
+    </Badge>
+  )
 }
 
-export function HealthPanel({ joints }: { joints: string[] }) {
+/** Values read from OPC UA. Without a live link they are history, and are not shown as if they were current. */
+function SignalRows({ signals, stale }: { signals: Record<string, Sig>; stale: boolean }) {
+  return (
+    <tbody>
+      {Object.entries(signals).map(([k, s]) => (
+        <tr key={k} className="border-t">
+          <td className="py-1 text-muted-foreground">{k.replaceAll("_", " ")}</td>
+          <td className="py-1 text-right tabular-nums">
+            {s.status === "NotOffered" ? (
+              <span className="text-muted-foreground">not offered</span>
+            ) : stale ? (
+              <span className="text-amber-600">not live</span>
+            ) : !s.good ? (
+              <span className="text-red-600">{s.status}</span>
+            ) : k === "start_up_time" ? (
+              new Date(s.value * 1000).toLocaleString()
+            ) : k === "operational_mode" ? (
+              OPERATIONAL_MODE[s.value] ?? String(s.value)
+            ) : (
+              `${fmt(s.value, k.endsWith("rms") || k.endsWith("kurtosis") ? 2 : 1)} ${s.unit ?? ""}`
+            )}
+          </td>
+        </tr>
+      ))}
+    </tbody>
+  )
+}
+
+export function HealthPanel({ joints, stale }: { joints: string[]; stale: boolean }) {
   const [c, setC] = useState<Condition | null>(null)
   const [events, setEvents] = useState<EventRow[]>([])
   const [signals, setSignals] = useState<string[]>([])
   const [signal, setSignal] = useState("joint.A3.motor_temperature")
   const [hours, setHours] = useState(1)
-  const [points, setPoints] = useState<Point[]>([])
+  const [trend, setTrend] = useState<{ now: number; point_s: number; points: Point[] } | null>(null)
   const [sim, setSim] = useState<{ wear: any[] } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [wearAxis, setWearAxis] = useState(3)
@@ -91,9 +139,9 @@ export function HealthPanel({ joints }: { joints: string[] }) {
   useEffect(() => {
     let alive = true
     const load = () =>
-      api<{ points: Point[] }>(`/api/condition/trend?signal=${encodeURIComponent(signal)}&hours=${hours}`).then(
-        (r) => alive && setPoints(r.points),
-        () => alive && setPoints([]),
+      api<{ now: number; point_s: number; points: Point[] }>(`/api/condition/trend?signal=${encodeURIComponent(signal)}&hours=${hours}`).then(
+        (r) => alive && setTrend(r),
+        () => alive && setTrend(null),
       )
     load()
     const t = setInterval(load, 5000)
@@ -104,14 +152,23 @@ export function HealthPanel({ joints }: { joints: string[] }) {
   }, [signal, hours])
 
   const chart = useMemo(() => {
-    const now = Date.now() / 1000
-    return points.map((p) => ({ t: +((p.t - now) / 60).toFixed(2), mean: p.mean, band: [p.min, p.max] }))
-  }, [points])
+    if (!trend) return []
+    const rows: { t: number; mean: number | null; band: [number, number] | null }[] = []
+    trend.points.forEach((p, i) => {
+      const prev = trend.points[i - 1]
+      // nothing was recorded in between: break the line instead of drawing a value nobody measured
+      if (prev && p.t - prev.t > 1.5 * trend.point_s) rows.push({ t: (prev.t + trend.point_s - trend.now) / 60, mean: null, band: null })
+      rows.push({ t: +((p.t - trend.now) / 60).toFixed(2), mean: p.mean, band: [p.min, p.max] })
+    })
+    return rows
+  }, [trend])
 
   const scopes = [...joints, "controller"]
   const notOffered = c ? Object.entries(c.discovery).filter(([, v]) => !v.startsWith("ns=")) : []
   const offered = c ? Object.entries(c.discovery).filter(([, v]) => v.startsWith("ns=")).length : 0
-  const vib = c?.external?.vibration
+  const external = Object.entries(c?.external ?? {})
+  // the last answer from the API is only current while both the stream and the controller link are
+  const old = stale || !!error || (c?.stale ?? true)
 
   const post = async (path: string, body?: object) => {
     try {
@@ -125,6 +182,14 @@ export function HealthPanel({ joints }: { joints: string[] }) {
   return (
     <div className="space-y-4">
       {error && <p className="rounded-md bg-red-500/10 p-2 text-sm text-red-600">{error}</p>}
+      {c && old && (
+        <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-sm">
+          <b>No live controller data.</b> Levels below are the last known ones, not the robot&apos;s present state.
+        </p>
+      )}
+      {c?.storage_error && (
+        <p className="rounded-md bg-red-500/10 p-2 text-sm text-red-600">Trends and events are not being saved: {c.storage_error}</p>
+      )}
 
       <Card>
         <CardHeader className="flex flex-row items-start justify-between gap-4 pb-3">
@@ -152,7 +217,9 @@ export function HealthPanel({ joints }: { joints: string[] }) {
           {c?.learning ? (
             <div>
               <div className="mb-1 flex justify-between text-xs text-muted-foreground">
-                <span>Learning healthy baseline ({c.window_s}s windows)…</span>
+                <span>
+                  Learning healthy baseline ({c.window_s}s windows){c.baseline_wait ? `: on hold, ${c.baseline_wait}` : "…"}
+                </span>
                 <span>
                   {c.baseline_done}/{c.baseline_needed}
                 </span>
@@ -169,15 +236,20 @@ export function HealthPanel({ joints }: { joints: string[] }) {
               </p>
             )
           )}
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className={`grid gap-3 sm:grid-cols-2 lg:grid-cols-4 ${old ? "opacity-60" : ""}`}>
             {scopes.map((s) => {
               const sc = c?.scopes[s]
               return (
                 <div key={s} className="rounded-md border p-3">
                   <div className="mb-2 flex items-center justify-between">
                     <span className="font-medium">{s === "controller" ? "Controller" : `Axis ${s}`}</span>
-                    <LevelBadge level={sc?.level ?? "ok"} />
+                    <LevelBadge level={!sc || (old && ["ok", "partial"].includes(sc.level)) ? "unknown" : sc.level} />
                   </div>
+                  {sc?.level === "partial" && !old && (
+                    <p className="mb-1 text-xs text-amber-600">
+                      No problem seen, but only {sc.judged} of {sc.judgeable} features could be judged.
+                    </p>
+                  )}
                   {sc?.hard_limits?.map((m) => (
                     <p key={m} className="mb-1 text-xs text-red-600">
                       {m}
@@ -188,7 +260,7 @@ export function HealthPanel({ joints }: { joints: string[] }) {
                       <li key={k} className="flex items-center justify-between gap-2" title={k}>
                         <span className="truncate text-muted-foreground">{FEATURE_LABEL[k] ?? k}</span>
                         <span className={`tabular-nums ${f.level === "alarm" ? "text-red-600" : f.level === "watch" ? "text-amber-600" : ""}`}>
-                          {f.learned && f.score !== null ? `${f.score.toFixed(1)}σ` : "learning"}
+                          {f.score !== null ? `${f.score.toFixed(1)}σ` : STATE_LABEL[f.state] ?? f.state}
                         </span>
                       </li>
                     ))}
@@ -233,8 +305,8 @@ export function HealthPanel({ joints }: { joints: string[] }) {
                   <XAxis dataKey="t" type="number" domain={["dataMin", 0]} tickFormatter={(v) => (Math.abs(chart[0]?.t ?? 0) < 5 ? `${(v * 60).toFixed(0)}s` : `${v.toFixed(0)}m`)} fontSize={11} />
                   <YAxis fontSize={11} domain={["auto", "auto"]} />
                   <Tooltip formatter={(v: any) => (Array.isArray(v) ? v.map((x) => x.toFixed(2)).join(" – ") : Number(v).toFixed(2))} labelFormatter={(l) => `${l} min`} />
-                  <Area dataKey="band" stroke="none" fill="#f97316" fillOpacity={0.15} isAnimationActive={false} />
-                  <Line dataKey="mean" stroke="#f97316" dot={false} strokeWidth={1.5} isAnimationActive={false} />
+                  <Area dataKey="band" connectNulls={false} stroke="none" fill="#f97316" fillOpacity={0.15} isAnimationActive={false} />
+                  <Line dataKey="mean" connectNulls={false} stroke="#f97316" dot={false} strokeWidth={1.5} isAnimationActive={false} />
                 </ComposedChart>
               </ResponsiveContainer>
             )}
@@ -277,22 +349,18 @@ export function HealthPanel({ joints }: { joints: string[] }) {
               </p>
             ) : (
               <>
-                <div className="flex gap-2">
-                  {vib?.simulated && <Badge variant="outline" className="border-amber-500 text-amber-700">simulated sensors</Badge>}
-                  <Badge variant="outline">{vib?.stale ? "stale" : vib?.connection.state}</Badge>
-                </div>
-                <table className="w-full text-xs">
-                  <tbody>
-                    {Object.entries(vib?.signals ?? {}).map(([k, s]) => (
-                      <tr key={k} className="border-t">
-                        <td className="py-1">{k}</td>
-                        <td className="py-1 text-right tabular-nums">
-                          {s.good ? `${fmt(s.value)} ${s.unit ?? ""}` : <span className="text-red-600">{s.status}</span>}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                {external.map(([name, src]) => (
+                  <div key={name}>
+                    <div className="flex gap-2">
+                      <Badge variant="outline">{name}</Badge>
+                      {src.simulated && <Badge variant="outline" className="border-amber-500 text-amber-700">simulated sensors</Badge>}
+                      <Badge variant="outline">{src.stale || stale || error ? "stale" : src.connection.state}</Badge>
+                    </div>
+                    <table className="w-full text-xs">
+                      <SignalRows signals={src.signals} stale={src.stale || stale || !!error} />
+                    </table>
+                  </div>
+                ))}
               </>
             )}
           </CardContent>
@@ -305,22 +373,7 @@ export function HealthPanel({ joints }: { joints: string[] }) {
           </CardHeader>
           <CardContent>
             <table className="w-full text-xs">
-              <tbody>
-                {Object.entries({ ...(c?.controller ?? {}), ...(c?.robot ?? {}) }).map(([k, s]) => (
-                  <tr key={k} className="border-t">
-                    <td className="py-1 text-muted-foreground">{k.replaceAll("_", " ")}</td>
-                    <td className="py-1 text-right tabular-nums">
-                      {s.good ? (
-                        k === "start_up_time" ? new Date(s.value * 1000).toLocaleString() : `${fmt(s.value, 1)} ${s.unit ?? ""}`
-                      ) : (
-                        <span className={s.status === "NotOffered" ? "text-muted-foreground" : "text-red-600"}>
-                          {s.status === "NotOffered" ? "not offered" : s.status}
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
+              <SignalRows signals={{ ...(c?.controller ?? {}), ...(c?.robot ?? {}) }} stale={old} />
             </table>
           </CardContent>
         </Card>

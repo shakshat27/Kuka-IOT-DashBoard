@@ -183,6 +183,7 @@ export function RecordingsPanel({
                 <span className="text-xs text-muted-foreground">
                   {new Date(m.started_at * 1000).toLocaleString()} · {m.stopped_at ? `${m.frames} frames` : "recording…"}
                   {m.incomplete_frames > 0 && ` · ${m.incomplete_frames} flagged`}
+                  {m.stop_reason && m.stop_reason !== "stopped by user" && <span className="text-amber-600"> · {m.stop_reason}</span>}
                 </span>
               </button>
               {m.stopped_at && (

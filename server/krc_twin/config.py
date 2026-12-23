@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel as _PydanticModel
+from pydantic import ConfigDict, Field, field_validator
+
+
+class BaseModel(_PydanticModel):
+    # a misspelt limit or timeout must be an error, not silently the default
+    model_config = ConfigDict(extra="forbid")
 
 
 class NamespaceRef(BaseModel):
@@ -23,7 +29,7 @@ class ControllerConfig(BaseModel):
     connect_timeout_s: float = 5.0
     session_timeout_s: float = 30.0
     sampling_interval_ms: float = 50
-    publishing_interval_ms: float = 100
+    publishing_interval_ms: float = 50
     heartbeat_interval_s: float = 1.0
     stale_after_s: float = 3.0
     reconnect_min_s: float = 0.5

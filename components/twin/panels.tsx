@@ -9,9 +9,10 @@ function fmt(v: unknown, digits = 2): string {
   return typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits) : "—"
 }
 
-function since(ts: number | null): string {
-  if (!ts) return "—"
-  const s = Math.max(0, Date.now() / 1000 - ts)
+/** Both times come from the bridge: this browser's clock may differ. */
+function since(ts: number | null | undefined, now: number | undefined): string {
+  if (!ts || !now) return "—"
+  const s = Math.max(0, now - ts)
   if (s < 60) return `${s.toFixed(0)} s`
   if (s < 3600) return `${(s / 60).toFixed(0)} min`
   return `${(s / 3600).toFixed(1)} h`
@@ -48,18 +49,20 @@ export function LinkBadge({ snapshot, status, stale }: { snapshot: Snapshot | nu
   )
 }
 
-export function ConnectionPanel({ snapshot, status }: { snapshot: Snapshot | null; status: StreamStatus }) {
+export function ConnectionPanel({ snapshot, status, receiving }: { snapshot: Snapshot | null; status: StreamStatus; receiving: boolean }) {
   const c = snapshot?.connection
   const dev = snapshot?.device ?? {}
   const rows: [string, React.ReactNode][] = [
     ["Endpoint", <code key="e" className="text-xs">{c?.endpoint ?? "—"}</code>],
-    ["Controller link", c?.state ?? "—"],
-    ["Connected for", since(c?.connected_since ?? null)],
-    ["Last sign of life", c?.alive_age_s != null ? `${c.alive_age_s.toFixed(1)} s ago` : "—"],
+    // without the bridge nobody knows how the controller link is doing
+    ["Controller link", !c ? "—" : receiving ? c.state : `unknown (was ${c.state})`],
+    ["Connected for", receiving ? since(c?.connected_since, snapshot?.t) : "—"],
+    ["Last sign of life", receiving && c?.alive_age_s != null ? `${c.alive_age_s.toFixed(1)} s ago` : "—"],
+    ["Server state", (receiving && c?.server_state) || "—"],
     ["Sessions / attempts", c ? `${c.sessions} / ${c.attempts}` : "—"],
     ["Manufacturer", dev.manufacturer?.value ?? "—"],
     ["Model", dev.model?.value ?? "—"],
-    ["User level", dev.user_level?.value ?? "—"],
+    ["User level at connect", dev.user_level?.value ?? "—"],
   ]
   return (
     <Card>
@@ -74,6 +77,12 @@ export function ConnectionPanel({ snapshot, status }: { snapshot: Snapshot | nul
         {status !== "open" && (
           <p className="rounded-md bg-red-500/10 p-2 text-red-600">
             The dashboard cannot reach the bridge. Is <code>krc-twin serve</code> (or <code>demo</code>) running?
+          </p>
+        )}
+        {receiving && c?.clock_offset_s != null && Math.abs(c.clock_offset_s) > 2 && (
+          <p className="rounded-md bg-amber-500/10 p-2 text-amber-700 dark:text-amber-400">
+            The controller&apos;s clock is {Math.abs(c.clock_offset_s).toFixed(0)} s {c.clock_offset_s > 0 ? "ahead of" : "behind"} the bridge PC.
+            Times shown here are the bridge&apos;s.
           </p>
         )}
         {c?.last_error && (
@@ -158,7 +167,9 @@ export function JointTable({ snapshot, stale }: { snapshot: Snapshot | null; sta
                     {temp ? (temp.good ? fmt(temp.value, 1) : <span className="text-red-600">{temp.status}</span>) : "—"}
                   </td>
                   <td className="py-1.5">
-                    {j.position_deg.good ? (
+                    {stale ? (
+                      <span className="text-xs text-amber-600">not live</span>
+                    ) : j.position_deg.good ? (
                       <span className="text-xs text-emerald-600">Good{j.unit_from === "default" ? " (unit assumed)" : ""}</span>
                     ) : (
                       <span className="text-xs text-red-600">{j.position_deg.status}</span>

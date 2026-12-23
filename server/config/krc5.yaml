@@ -14,7 +14,7 @@ controller:
   connect_timeout_s: 5.0
   session_timeout_s: 30.0
   sampling_interval_ms: 50
-  publishing_interval_ms: 100
+  publishing_interval_ms: 50     # keep at or below 1000 / stream.rate_hz, or recordings turn into steps
   # Liveness: the server is polled this often; if nothing (heartbeat or data) arrives for
   # stale_after_s the whole snapshot is marked stale. Values themselves only change on motion,
   # so per-value age is NOT used to decide staleness.

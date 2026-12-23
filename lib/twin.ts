@@ -32,6 +32,8 @@ export type Snapshot = {
     endpoint: string
     connected_since: number | null
     alive_age_s: number | null
+    clock_offset_s: number | null
+    server_state: string | null
     last_error: string | null
     last_error_kind: string | null
     attempts: number
@@ -42,6 +44,7 @@ export type Snapshot = {
   device: Record<string, any>
   profile: { id: string; name: string; verified: boolean }
   joints: JointState[]
+  condition?: { learning: boolean; baseline_done: number; baseline_needed: number; levels: Record<string, string> }
   recording: { id: string; frames: number; incomplete_frames: number; elapsed_s: number } | null
 }
 
@@ -87,7 +90,9 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   if (TOKEN) headers.set("Authorization", `Bearer ${TOKEN}`)
   if (init.body) headers.set("Content-Type", "application/json")
-  const res = await fetch(`${API_BASE}${path}`, { ...init, headers, cache: "no-store" })
+  const res = await fetch(`${API_BASE}${path}`, { ...init, headers, cache: "no-store" }).catch(() => {
+    throw new Error(`Cannot reach the bridge at ${API_BASE}`)
+  })
   if (!res.ok) {
     let detail = res.statusText
     try {
@@ -122,7 +127,9 @@ export type StreamStatus = "connecting" | "open" | "closed"
 export type HistoryPoint = { t: number; q: (number | null)[]; temp: (number | null)[]; stale: boolean }
 
 const UI_HZ = 15            // React re-render rate; the socket may deliver faster
+const CHART_EVERY = 5       // the chart redraws on every 5th UI tick: it is far costlier than the rest
 const HISTORY_S = 120
+const GAP_S = 1             // samples further apart than this are not joined by a line
 const SILENCE_STALE_S = 2.5 // no message for this long => treat as stale in the UI
 
 export function useTwinStream() {
@@ -130,7 +137,9 @@ export function useTwinStream() {
   const [status, setStatus] = useState<StreamStatus>("connecting")
   const [history, setHistory] = useState<HistoryPoint[]>([])
   const [silent, setSilent] = useState(false)
+  const [pose, setPose] = useState<(number | null)[] | null>(null)
   const latest = useRef<Snapshot | null>(null)
+  const held = useRef<(number | null)[]>([]) // last Good twin angle per axis; null = never received one
   const buf = useRef<HistoryPoint[]>([])
   const lastMsg = useRef(0)
 
@@ -158,6 +167,11 @@ export function useTwinStream() {
             q: s.joints.map((j) => (j.position_deg.good ? (j.position_deg.value as number) : null)),
             temp: s.joints.map((j) => (j.motor_temperature_c?.good ? (j.motor_temperature_c.value as number) : null)),
           }
+          held.current = s.joints.map((j, i) => j.twin_rad ?? held.current[i] ?? null)
+          const prev = buf.current[buf.current.length - 1]
+          if (prev && p.t < prev.t) buf.current = [] // the bridge's clock was set back
+          else if (prev && p.t - prev.t > GAP_S)
+            buf.current.push({ t: prev.t + 0.001, stale: true, q: p.q.map(() => null), temp: p.temp.map(() => null) })
           buf.current.push(p)
           const cutoff = s.t - HISTORY_S
           while (buf.current.length && buf.current[0].t < cutoff) buf.current.shift()
@@ -175,9 +189,13 @@ export function useTwinStream() {
     }
     connect()
 
+    let tick = 0
     const ui = setInterval(() => {
-      if (latest.current) setSnapshot(latest.current)
-      setHistory(buf.current.slice())
+      if (latest.current) {
+        setSnapshot(latest.current)
+        setPose(held.current)
+      }
+      if (tick++ % CHART_EVERY === 0) setHistory(buf.current.slice())
       setSilent(lastMsg.current > 0 && (performance.now() - lastMsg.current) / 1000 > SILENCE_STALE_S)
     }, 1000 / UI_HZ)
 
@@ -191,5 +209,5 @@ export function useTwinStream() {
 
   // The dashboard trusts nothing it cannot see refreshing: silence counts as stale.
   const stale = !snapshot || snapshot.stale || silent || status !== "open"
-  return { snapshot, status, history, stale, silent }
+  return { snapshot, status, history, pose, stale, silent }
 }

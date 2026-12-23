@@ -77,13 +77,14 @@ def _demo(args: argparse.Namespace) -> None:
 
 async def _probe_async(args: argparse.Namespace) -> dict:
     """Read-only survey of a controller: namespace array and the address space below Objects."""
-    from asyncua import Client, ua
+    from asyncua import ua
 
     from .config import load_settings
+    from .readonly import ReadOnlyClient
 
     settings = load_settings(args.config)
     c = settings.controller
-    client = Client(args.endpoint or c.endpoint, timeout=c.connect_timeout_s)
+    client = ReadOnlyClient(args.endpoint or c.endpoint, timeout=c.connect_timeout_s)
     if c.username:
         client.set_user(c.username)
     if c.password:
@@ -172,6 +173,8 @@ def main(argv: list[str] | None = None) -> None:
 
     args = p.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.log_level.lower() != "debug":   # asyncua logs every publish at info: gigabytes on a bridge left running
+        logging.getLogger("asyncua").setLevel(logging.WARNING)
     args.fn(args)
 
 

@@ -89,12 +89,12 @@ export function TwinViewer({
   profile,
   q,
   ghostQ,
-  stale,
+  live: isLive,
 }: {
   profile: RobotProfile
   q: (number | null)[] | null
   ghostQ?: (number | null)[] | null
-  stale: boolean
+  live: boolean
 }) {
   const host = useRef<HTMLDivElement>(null)
   const live = useRef<Arm | null>(null)
@@ -171,8 +171,8 @@ export function TwinViewer({
   useEffect(() => {
     if (!live.current) return
     pose(live.current, q)
-    live.current.materials[0].color.setHex(stale ? STALE : LIVE)
-  }, [q, stale])
+    live.current.materials[0].color.setHex(isLive ? LIVE : STALE)
+  }, [q, isLive, profile])
 
   useEffect(() => {
     if (!ghost.current) return

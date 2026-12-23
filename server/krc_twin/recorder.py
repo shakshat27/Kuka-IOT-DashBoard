@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import re
 import time
 from collections import deque
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .profile import RobotProfile
+
+log = logging.getLogger(__name__)
 
 RECORDING_ID = re.compile(r"^\d{8}T\d{6}Z(-[a-z0-9-]{1,40})?$")
 
@@ -146,6 +149,20 @@ class Recorder:
         tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         tmp.replace(self.dir / f"{meta['id']}.json")
 
+    def recover(self) -> None:
+        """Close recordings that a crash or power cut left open, so they can be opened and exported."""
+        for meta in self.list():
+            if meta.get("stopped_at") or (self.active and self.active.id == meta["id"]):
+                continue
+            try:
+                frames = list(self.frames(meta["id"]))
+                meta.update(stopped_at=frames[-1].t if frames else meta["started_at"], frames=len(frames),
+                            incomplete_frames=sum(not f.complete for f in frames),
+                            stop_reason="interrupted: the bridge ended during the recording")
+                self._write_meta(meta)
+            except (OSError, RecordingError, KeyError, ValueError):
+                log.warning("could not recover recording %s", meta.get("id"), exc_info=True)
+
     # ---------------- reading back ----------------
 
     def _path(self, rid: str, ext: str) -> Path:
@@ -199,19 +216,30 @@ class Recorder:
         return buf.getvalue(), kept, dropped
 
 
+SPEED_BASE_S = 0.2
+
+
 def motion_stats(frames: list[Frame], joints: list[str]) -> dict[str, Any]:
-    """Per-joint range and peak speed over complete frames; used to sanity-check a recording."""
+    """Per-joint range and peak speed over complete frames; used to sanity-check a recording.
+
+    Frames are taken on the bridge's clock while values arrive in publishing steps, so neighbouring
+    frames can hold the same value and then jump. Speed is therefore measured over SPEED_BASE_S.
+    """
     good = [f for f in frames if f.complete]
     stats: dict[str, Any] = {"frames": len(frames), "complete": len(good)}
     if len(good) < 2:
         return stats
+    pairs, k = [], 0
+    for b in good:
+        while good[k + 1].t <= b.t - SPEED_BASE_S and good[k + 1] is not b:
+            k += 1
+        if b.t - good[k].t >= SPEED_BASE_S:
+            pairs.append((good[k], b))
     for i, j in enumerate(joints):
         qs = [f.q_deg[i] for f in good]
         peak = 0.0
-        for a, b in zip(good, good[1:]):
-            dt = b.t - a.t
-            if dt > 0:
-                peak = max(peak, abs(b.q_deg[i] - a.q_deg[i]) / dt)
+        for a, b in pairs:
+            peak = max(peak, abs(b.q_deg[i] - a.q_deg[i]) / (b.t - a.t))
         stats[j] = {"min_deg": min(qs), "max_deg": max(qs), "peak_speed_dps": round(peak, 2)}
     stats["duration_s"] = round(good[-1].t - good[0].t, 3)
     return stats

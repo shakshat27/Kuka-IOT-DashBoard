@@ -30,14 +30,14 @@ A **read-only digital twin and condition monitor for KUKA KR C5 controllers**: i
 |---|---|
 | New OPC UA session for **every HTTP poll** (every 2 s, per browser tab): exhausts controller session slots | One persistent session per bridge, data through a subscription |
 | Errors turned into `None` or hidden | Every value carries its OPC UA StatusCode; Bad values are shown as Bad and the twin holds the last good pose |
-| No idea whether data was fresh | Heartbeat liveness; values flagged stale when the link goes quiet. A robot standing still is **not** stale (tested) |
+| No idea whether data was fresh | Two proofs of life: the server answers a heartbeat, and the subscription still publishes. Values are flagged stale when either stops, and values from before a reconnect don't count as Good until sent again. A robot standing still is **not** stale (tested) |
 | Crash or hang on network loss | Reconnect with exponential backoff and jitter; namespaces re-resolved after each reconnect |
 | Endpoint and password hardcoded in source | YAML profile + credentials only from environment variables |
 | Namespace indices hardcoded | Looked up by URI when known, observed index as fallback, resolution shown in the UI |
-| Units assumed | `EngineeringUnits` read from the server; radians converted; "unit assumed" shown when the server gives none |
+| Units assumed | `EngineeringUnits` read from the server; radians converted; "unit assumed" shown when the server gives none; a unit the bridge doesn't know makes the value not Good instead of being taken for degrees |
 | Fake stats, fake charts, `alert()` buttons | Nothing on screen is invented |
-| — | Strictly read-only: no write or method-call code path exists; a test fails the build if one appears |
-| — | API binds to localhost; refuses non-local binding without `KRC_TWIN_API_TOKEN`; path-traversal-safe recording IDs |
+| — | Strictly read-only: every OPC UA client is a `ReadOnlyClient` that refuses to send anything but connect, browse, read and subscribe requests (`readonly.py`). Tested by trying to write to a node that the simulated controller *would* let it write |
+| — | API binds to localhost; refuses non-local binding without `KRC_TWIN_API_TOKEN`; path-traversal-safe recording IDs; browser requests from other websites refused (WebSocket and POST; `KRC_TWIN_CORS` lists the allowed origins) |
 
 ## Quick start (no robot needed)
 
@@ -55,7 +55,7 @@ npm run dev                             # dashboard on http://localhost:3000
 
 `krc-twin fakekrc --chaos` runs the simulator alone and drops it for 5 s every 20 s, to watch the bridge recover.
 
-In the demo, open the **Health** tab: the engine learns a healthy baseline (about 5 minutes; the demo uses 10 s windows), then shows per-axis health. Use **Simulator controls → Inject** to wear the A3 gearbox and watch A3, and only A3, go to WATCH and then ALARM. **Heal** removes the wear. `krc-twin demo --fresh` forgets the demo's learned baseline and trends.
+In the demo, open the **Health** tab: the engine first builds up the motors' thermal history (about 4 minutes), learns a healthy baseline (about 5 more; the demo uses 10 s windows), then shows per-axis health. Use **Simulator controls → Inject** to wear the A3 gearbox and watch A3, and only A3, go to WATCH and then ALARM. **Heal** removes the wear. `krc-twin demo --fresh` forgets the demo's learned baseline and trends.
 
 ### How the simulator makes its data
 
@@ -69,19 +69,29 @@ In the demo, open the **Health** tab: the engine learns a healthy baseline (abou
 
 ## Predictive maintenance (condition monitoring)
 
-**What it does**: every window (60 s by default) it turns raw samples into features per axis and for the controller, compares each with what *this* robot did when healthy *under the same load*, and raises WATCH (4σ) or ALARM (6σ) when the difference holds for 3 windows in a row. It clears with the same persistence, so it doesn't flicker.
+**What it does**: every window (60 s by default) it turns raw samples into features per axis and for the controller, compares each with what *this* robot did when healthy *under the same load*, and raises WATCH (4σ) or ALARM (6σ) when the difference holds for 3 windows in a row. It clears with the same persistence, so it doesn't flicker. Windows that can't be judged are skipped: they neither raise nor clear anything.
 
 | Feature | Compared against | Catches |
 |---|---|---|
-| Motor temperature | speed averaged with the motor's thermal time constant | friction (gearbox, bearing, brake drag), cooling loss |
+| Motor temperature | speed averaged with the motor's thermal time constant, minus what the other motors' temperatures did | friction (gearbox, bearing, brake drag), cooling loss |
 | Effective load rate | speed in the same window | rising friction, payload change |
 | Vibration RMS (per gearbox) | speed in the same window | wear, misalignment, imbalance |
 | Vibration kurtosis | its healthy level (≈ 3) | impacts from pitting or a damaged tooth (early) |
-| Cabinet fan speed, cabinet temperature | healthy level | clogged filter, failing fan |
+| Cabinet fan speed, cabinet temperature | healthy level (temperature: minus what the motors' temperatures did) | clogged filter, failing fan |
 
 Hard limits (motor ≥ 110 °C, load ≥ 100 %, cabinet ≥ 55 °C) alarm regardless of the baseline.
 
-**Why "against load" rather than fixed thresholds**: a motor is hotter on a fast cycle than a slow one, and a gearbox vibrates more at speed. Fixed thresholds either miss wear or false-alarm every time the program changes. The baseline is a least-squares line of the feature against its load regressor, with a robust (median absolute deviation) noise estimate. It is learned once (240 windows = 4 h by default), stored in SQLite and survives restarts. **Relearn baseline** after maintenance or a program change.
+**Why "against load" rather than fixed thresholds**: a motor is hotter on a fast cycle than a slow one, and a gearbox vibrates more at speed. Fixed thresholds either miss wear or false-alarm every time the program changes. The baseline is a least-squares line of the feature against its load regressor, with a noise estimate from the median absolute deviation and the 95th percentile, so that a break which happens every shift counts as normal. It is learned once per controller endpoint (240 windows = 4 h of *moving*, after about 25 min of thermal warm-up, by default), stored in SQLite and survives restarts, as do raised alarms. **Relearn baseline** after maintenance or a program change.
+
+**When it does not judge**, it says so instead of showing OK:
+- *outside learned range*: the robot runs at speeds the baseline never saw (a new or faster program). The line would be a guess there. Relearn.
+- *building history*: a motor's temperature depends on the last half hour or so, which is unknown after a bridge start or a long gap.
+- *no data*: less than half of the window had Good, fresh samples.
+- An axis is **OK** only when all its features were judged, **PARTIAL** when some were, **UNKNOWN** when none were.
+
+After a baseline from one steady program the learned range is narrow (about ±5 % of the speed), so expect PARTIAL or UNKNOWN as soon as the cycle time changes.
+
+**Room temperature** heats all motors and the cabinet together, so the median deviation of the other motors is subtracted. The price is that a fault heating *every* axis equally is only caught by the hard limits. The correction needs at least three other motors with a temperature.
 
 **What it does not do**: no remaining-useful-life number. That needs run-to-failure data from these robots, which nobody here has. It can say honestly "A3 now behaves measurably differently from how it did when healthy, by this much, since then".
 
@@ -91,6 +101,8 @@ Hard limits (motor ≥ 110 °C, load ≥ 100 %, cabinet ≥ 55 °C) alarm regard
 
 **Tested** (offline, hours of simulated robot time; see `tests/test_condition.py`):
 - three 10-hour healthy runs with different seeds raise **zero** alerts
+- so do healthy runs with a faster program, a hall that warms up by 6 °C, breaks with the configured thermal time constant off by a factor of 2 or 3, and a bridge restart next to hot motors
+- A3 wear is still found, on A3 only, with those breaks and the warming hall
 - the same holds without `ActualSpeed`, with speed derived from position
 - gearbox wear on A3 alarms on **A3 only**, within the first half of the wear ramp, on vibration RMS, temperature and kurtosis
 - a failing cabinet fan alarms on the controller only
@@ -115,7 +127,7 @@ These numbers describe the detector against this simulator's fault model, not ag
 4. **Security**: the default is `security: None`, which sends the password in plain text. If the controller offers `Basic256Sha256` / `SignAndEncrypt`, set it in the profile with a client certificate.
 5. **Serve**: `server\.venv\Scripts\krc-twin serve`, then open the dashboard.
 6. **Calibrate the twin**: jog **one axis at a time** on the pendant and check that the twin moves the same joint the same way. Fix `sign` / `offset_deg` / `limits_deg` in `server/krc_twin/profiles/<robot>.json`, then set `"verified": true`. For a different robot model, copy the profile and change `robot_profile` in the YAML.
-7. **Condition monitoring**: let the robot run its normal production program for the baseline period (4 h by default) before trusting the Health tab. Don't learn the baseline right after a repair on a part that's still running in.
+7. **Condition monitoring**: set the hard limits (`health.motor_temp_alarm_c` and the others) from the robot's own documentation; the defaults are placeholders, not KUKA values. Let the robot run its normal production, breaks included, for the baseline period (4 h by default) before trusting the Health tab. Don't learn the baseline right after a repair on a part that's still running in.
 
 ## API
 
@@ -127,7 +139,7 @@ These numbers describe the detector against this simulator's fault model, not ag
 | `GET /api/history?seconds=60` | rolling buffer + per-joint range / peak speed |
 | `POST /api/recordings` · `POST /api/recordings/stop` | start / stop recording |
 | `GET /api/recordings` · `GET /api/recordings/{id}` | list / fetch (decimated) |
-| `GET /api/recordings/{id}/twin.csv` | complete frames only, twin radians, `t` from 0, for simulator replay |
+| `GET /api/recordings/{id}/twin.csv` | complete frames only, twin radians, `t` from 0, for simulator replay. Values are sampled on the bridge's clock, not interpolated: differentiate over 0.2 s or more, or smooth first |
 | `GET /api/condition` | health per axis and controller, learning progress, what the controller offers, vibration source status |
 | `GET /api/condition/signals` · `GET /api/condition/trend?signal=…&hours=24` | long-term trends (min/mean/max per bucket) |
 | `GET /api/condition/events?hours=168` | health state changes |
@@ -141,7 +153,7 @@ These numbers describe the detector against this simulator's fault model, not ag
 cd server; .venv\Scripts\python -m pytest -q
 ```
 
-44 tests. The integration tests run against the simulated KR C5 and cover:
+84 tests. The integration tests run against the simulated KR C5 and cover:
 - values flow end to end with their status
 - exactly one session is held no matter how many snapshots are taken
 - a wrong password is reported as an auth error
@@ -158,6 +170,10 @@ cd server; .venv\Scripts\python -m pytest -q
 - a signal the controller doesn't offer is "not offered", not an error
 - a vibration sensor that dies goes stale on its own, without affecting the controller link, and its stale data isn't used
 - the detector tests listed under Predictive maintenance
+- `test_regressions.py`: one test per way the bridge used to mislead (old values after a reconnect, a dead subscription, clock steps, unknown units, silent sensors "clearing" an alarm, a full disk, other websites, ...)
+- forward kinematics against a separate trigonometric calculation, and the KR 16-2's published 1611 mm reach
+
+There is no linter set up for the dashboard; `npm run typecheck` and `npm run build` are the checks.
 
 ## Roadmap
 
@@ -168,12 +184,16 @@ cd server; .venv\Scripts\python -m pytest -q
 
 ## Known issues
 
+- A robot profile holds axes and flange only. Tool, base and KUKA's A/B/C angles are not modelled, so the twin shows the flange, not the TCP.
+- A page that tricks the browser by DNS rebinding could still *read* the API on localhost when no `KRC_TWIN_API_TOKEN` is set. It can't POST or open the WebSocket.
+- With a token, the WebSocket carries it in the URL, so it appears in the bridge's access log.
+
 - `npm audit` reports PostCSS advisories that reach this project through Next.js 15's bundled copy. It only runs at build time on this repo's own CSS; the fix needs Next 16, a major upgrade not done yet.
 
 ## Layout
 
 ```
-server/krc_twin/   bridge.py (OPC UA + discovery), api.py, recorder.py, profile.py, nodemap.py, cli.py,
+server/krc_twin/   bridge.py (OPC UA + discovery), readonly.py (request allow-list), api.py, recorder.py, profile.py, nodemap.py, cli.py,
                    health.py (condition engine), trends.py (SQLite), sim_model.py + fakekrc.py (simulator)
 server/config/     controller profiles (node map, timings)
 server/tests/      pytest suite (simulated KRC)

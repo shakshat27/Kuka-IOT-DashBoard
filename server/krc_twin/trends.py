@@ -6,12 +6,17 @@ default) as they arrive. Only Good, fresh, numeric values are stored; gaps stay 
 
 from __future__ import annotations
 
+import itertools
 import json
+import logging
+import math
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agg (
@@ -30,26 +35,45 @@ class TrendStore:
     def __init__(self, path: str | Path, bucket_s: float = 60.0, retention_days: int = 365) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.bucket_s = bucket_s
         self.retention_days = retention_days
-        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        # Writes happen on the event loop, so they may not wait long, and may never wait for a reader:
+        # readers get their own connection (WAL lets both work at once).
+        self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=1.0)
         self._db.executescript(SCHEMA)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._lock = threading.Lock()
+        self._rdb = sqlite3.connect(self.path, check_same_thread=False)
+        self._rlock = threading.Lock()
+        # Rows hold bucket numbers, so their time is only right with the bucket size they were written with.
+        stored = self.get("bucket_s")
+        if stored is None:
+            self.put("bucket_s", bucket_s)
+        elif stored != bucket_s:
+            log.warning("%s was written with %s s buckets; keeping that instead of the configured %s s",
+                        self.path, stored, bucket_s)
+            bucket_s = stored
+        self.bucket_s = bucket_s
         self._bucket: int | None = None
         self._acc: dict[str, list[float]] = {}   # signal -> [n, sum, min, max]
         self._last_prune = 0.0
+        self.error: str | None = None            # why data is being lost; cleared by the next good write
 
     def close(self) -> None:
-        self.flush()
-        self._db.close()
+        try:
+            self.flush()
+        finally:
+            self._rdb.close()
+            self._db.close()
 
     # ---------------- writing ----------------
 
     def add(self, t: float, sample: dict[str, float]) -> None:
         b = int(t // self.bucket_s)
         if self._bucket is not None and b != self._bucket:
-            self.flush()
+            try:
+                self.flush()
+            finally:   # if the disk refuses, this bucket becomes a gap; don't retry it on every sample
+                self._acc, self._bucket = {}, b
         self._bucket = b
         for k, v in sample.items():
             a = self._acc.get(k)
@@ -72,14 +96,15 @@ class TrendStore:
                    ON CONFLICT(signal,bucket) DO UPDATE SET
                      mean=(agg.mean*agg.n + excluded.mean*excluded.n)/(agg.n+excluded.n),
                      n=agg.n+excluded.n, min=MIN(agg.min,excluded.min), max=MAX(agg.max,excluded.max)""", rows)
-        self._acc = {}
+        self._acc, self.error = {}, None
         if time.time() - self._last_prune > 3600:
             self.prune()
 
     def prune(self) -> None:
         cutoff = int((time.time() - self.retention_days * 86400) // self.bucket_s)
+        names = self.signals()   # per signal, so the primary key finds the rows without a full scan
         with self._lock, self._db:
-            self._db.execute("DELETE FROM agg WHERE bucket < ?", (cutoff,))
+            self._db.executemany("DELETE FROM agg WHERE signal=? AND bucket<?", [(n, cutoff) for n in names])
             self._db.execute("DELETE FROM events WHERE t < ?", (time.time() - self.retention_days * 86400,))
         self._last_prune = time.time()
 
@@ -106,32 +131,44 @@ class TrendStore:
     # ---------------- reading ----------------
 
     def signals(self) -> list[str]:
-        with self._lock:
-            return [r[0] for r in self._db.execute("SELECT DISTINCT signal FROM agg ORDER BY signal")]
+        # hops from name to name through the primary key; SELECT DISTINCT would read every row
+        with self._rlock:
+            return [r[0] for r in self._rdb.execute(
+                """WITH RECURSIVE s(x) AS (SELECT MIN(signal) FROM agg
+                   UNION ALL SELECT (SELECT MIN(signal) FROM agg WHERE signal > x) FROM s WHERE x IS NOT NULL)
+                   SELECT x FROM s WHERE x IS NOT NULL""")]
+
+    def _buckets_per_point(self, since: float, until: float, max_points: int) -> int:
+        return max(1, math.ceil((until - since) / self.bucket_s / max_points))
+
+    def point_s(self, since: float, until: float, max_points: int = 500) -> float:
+        """Time covered by one point of ``series``; points further apart than this have a gap between them."""
+        return self._buckets_per_point(since, until, max_points) * self.bucket_s
 
     def series(self, signal: str, since: float, until: float | None = None, max_points: int = 500) -> list[dict]:
         until = until or time.time()
         lo, hi = int(since // self.bucket_s), int(until // self.bucket_s)
-        with self._lock:
-            rows = self._db.execute(
+        with self._rlock:
+            rows = self._rdb.execute(
                 "SELECT bucket,n,mean,min,max FROM agg WHERE signal=? AND bucket BETWEEN ? AND ? ORDER BY bucket",
                 (signal, lo, hi)).fetchall()
         # include the bucket still being filled, so the newest point is visible
         a = self._acc.get(signal)
         if a and self._bucket is not None and lo <= self._bucket <= hi:
             rows = [r for r in rows if r[0] != self._bucket] + [(self._bucket, a[0], a[1] / a[0], a[2], a[3])]
-        step = max(1, len(rows) // max_points)
+        # group by time, not by row count: rows on either side of an outage must not be averaged together
+        step = self._buckets_per_point(since, until, max_points)
         out = []
-        for i in range(0, len(rows), step):
-            chunk = rows[i:i + step]
+        for k, group in itertools.groupby(rows, key=lambda r: r[0] // step):
+            chunk = list(group)
             n = sum(r[1] for r in chunk)
-            out.append({"t": chunk[0][0] * self.bucket_s, "mean": sum(r[2] * r[1] for r in chunk) / n,
+            out.append({"t": k * step * self.bucket_s, "mean": sum(r[2] * r[1] for r in chunk) / n,
                         "min": min(r[3] for r in chunk), "max": max(r[4] for r in chunk), "n": n})
         return out
 
     def events(self, since: float = 0, limit: int = 200) -> list[dict]:
-        with self._lock:
-            rows = self._db.execute(
+        with self._rlock:
+            rows = self._rdb.execute(
                 "SELECT id,t,level,scope,feature,message,data FROM events WHERE t>=? ORDER BY t DESC LIMIT ?",
                 (since, limit)).fetchall()
         return [{"id": r[0], "t": r[1], "level": r[2], "scope": r[3], "feature": r[4], "message": r[5],

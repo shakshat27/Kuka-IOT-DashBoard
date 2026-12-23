@@ -9,7 +9,7 @@ import type { HistoryPoint } from "@/lib/twin"
 const COLORS = ["#f97316", "#0ea5e9", "#22c55e", "#a855f7", "#eab308", "#ef4444"]
 const MAX_POINTS = 300
 
-export function LiveChart({ history, joints }: { history: HistoryPoint[]; joints: string[] }) {
+export function LiveChart({ history, joints, stale }: { history: HistoryPoint[]; joints: string[]; stale: boolean }) {
   const [mode, setMode] = useState<"q" | "temp">("q")
   const [window_s, setWindow] = useState(60)
 
@@ -17,9 +17,9 @@ export function LiveChart({ history, joints }: { history: HistoryPoint[]; joints
     if (!history.length) return []
     const now = history[history.length - 1].t
     const pts = history.filter((p) => p.t >= now - window_s)
-    const step = Math.max(1, Math.floor(pts.length / MAX_POINTS))
+    const step = Math.max(1, Math.ceil(pts.length / MAX_POINTS))
     return pts
-      .filter((_, i) => i % step === 0)
+      .filter((p, i) => i % step === 0 || p.stale) // thinning out must not remove a gap
       .map((p) => {
         const row: Record<string, number | null> = { t: +(p.t - now).toFixed(2) }
         const src = mode === "q" ? p.q : p.temp
@@ -33,7 +33,9 @@ export function LiveChart({ history, joints }: { history: HistoryPoint[]; joints
       <CardHeader className="flex flex-row items-start justify-between gap-4 pb-2">
         <div>
           <CardTitle className="text-base">Live trends</CardTitle>
-          <CardDescription>Stale or Bad samples are drawn as gaps.</CardDescription>
+          <CardDescription>
+            {stale ? <span className="text-amber-600">Not live: 0 s is the last sample received.</span> : "Stale or Bad samples are drawn as gaps."}
+          </CardDescription>
         </div>
         <div className="flex gap-2">
           <Tabs value={mode} onValueChange={(v) => setMode(v as "q" | "temp")}>

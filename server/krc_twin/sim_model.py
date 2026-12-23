@@ -89,6 +89,8 @@ class SimModel:
     def __init__(self, seed: int = 0, wear: list[Wear] | None = None) -> None:
         self.rng = random.Random(seed)
         self.wear = wear or []
+        self.ambient_c = AMBIENT_C      # room temperature; tests change it
+        self.motor_tau_s = 100.0        # thermal time constant of the motors (short, to keep the demo quick)
         self.s = SimState()
         self._speed_ewma = [0.0] * 6
         self._vib_ewma: dict[int, list[float]] = {a: [0.0, 0.0, 3.0] for a in VIBRATION_AXES}
@@ -112,7 +114,7 @@ class SimModel:
             self._speed_ewma[i] += (sp - self._speed_ewma[i]) * min(1.0, dt / 20.0)
             # thermal: heat ~ speed * (1 + friction), cool towards ambient
             heat = 0.02 * sp * (1.0 + 1.5 * f) + 0.05 * f
-            s.temp[i] += dt * (heat - 0.01 * (s.temp[i] - AMBIENT_C))
+            s.temp[i] += dt / self.motor_tau_s * (100.0 * heat - (s.temp[i] - self.ambient_c))
             # effective load: % of continuous rating, smoothed (vendors use a Joule integral)
             target = min(100.0, 8.0 + 1.1 * self._speed_ewma[i] * (1.0 + 1.2 * f))
             s.load_rate[i] += (target - s.load_rate[i]) * min(1.0, dt / 30.0)
@@ -131,7 +133,7 @@ class SimModel:
         s.cabinet_fan_rpm = 2800.0 * (1.0 - fw) + self.rng.gauss(0, 15)
         s.cpu_fan_rpm = 3600.0 + self.rng.gauss(0, 20)
         avg_speed = sum(abs(v) for v in s.speed) / 6
-        target_cab = 33.0 + 0.05 * avg_speed + 12.0 * fw
+        target_cab = self.ambient_c + 3.0 + 0.05 * avg_speed + 12.0 * fw
         s.cabinet_temp += (target_cab - s.cabinet_temp) * min(1.0, dt / 120.0)
         s.energy_kwh += dt / 3600.0 * (0.4 + 0.004 * avg_speed)
         s.power_on_s += dt

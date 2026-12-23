@@ -153,7 +153,7 @@ class FakeKrc:
         n["Temperature"] = await var(cps, "Temperature", s.cabinet_temp, ua.VariantType.Double, dev_ns)
         safety = await obj(controller, "SafetyStates", dev_ns)
         sps = await obj(safety, "ParameterSet", dev_ns)
-        n["OperationalMode"] = await var(sps, "OperationalMode", 4, ua.VariantType.Int32, dev_ns)  # AUTOMATIC
+        n["OperationalMode"] = await var(sps, "OperationalMode", 3, ua.VariantType.Int32, dev_ns)  # AUTOMATIC
         n["EmergencyStop"] = await var(sps, "EmergencyStop", False, ua.VariantType.Boolean, dev_ns)
         n["ProtectiveStop"] = await var(sps, "ProtectiveStop", False, ua.VariantType.Boolean, dev_ns)
 

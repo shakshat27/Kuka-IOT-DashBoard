@@ -11,8 +11,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import secrets
+import time
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -21,8 +23,6 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from .bridge import KrcBridge
-import time
-
 from .config import Settings
 from .health import HealthEngine
 from .profile import forward_kinematics
@@ -43,6 +43,34 @@ class WearRequest(BaseModel):
     severity: float = Field(0.6, gt=0, le=1.0)
 
 
+class OriginGuard:
+    """Refuse browser requests from other sites that CORS does not stop.
+
+    CORS only hides responses. A web page anywhere could still open the WebSocket on localhost, or send
+    a POST without a body (stop a recording, forget the baseline). Browsers always name the page's
+    origin on both; clients that are not browsers send none and are let through.
+    """
+
+    def __init__(self, app: Any, origins: list[str]) -> None:
+        self.app, self.origins = app, origins
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        guarded = scope["type"] == "websocket" or (scope["type"] == "http" and scope["method"] not in ("GET", "HEAD", "OPTIONS"))
+        origin = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k == b"origin"), None)
+        if guarded and origin is not None and origin not in self.origins and "*" not in self.origins:
+            if scope["type"] == "websocket":
+                await receive()
+                await send({"type": "websocket.close", "code": 4403, "reason": "origin not allowed"})
+            else:
+                await JSONResponse({"detail": f"origin {origin} not allowed (KRC_TWIN_CORS)"}, 403)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def _same(provided: str | None, token: str) -> bool:
+    return bool(provided) and secrets.compare_digest(provided.encode(), token.encode())
+
+
 def vibration_map(settings: Settings) -> dict[str, dict[str, str]]:
     """joint -> {feature: signal key} for external signals tagged with a joint."""
     out: dict[str, dict[str, str]] = {}
@@ -59,21 +87,42 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
     recorder = Recorder(settings.recordings_dir, bridge.joints)
     clients: set[asyncio.Queue[str]] = set()
     token = os.environ.get("KRC_TWIN_API_TOKEN") or None
-    latest: dict[str, Any] = {}
     hc = settings.health
     store = TrendStore(hc.db, bucket_s=hc.trend_bucket_s, retention_days=hc.retention_days)
     engine = HealthEngine(hc, bridge.joints, vibration_map(settings), sample_hz=settings.stream.rate_hz)
-    baseline_key = f"baseline:{bridge.profile.id}:{hc.window_s}"
+    # A baseline belongs to one robot and one way of computing the features.
+    endpoint = settings.controller.endpoint
+    baseline_key = f"baseline2:{endpoint}:{bridge.profile.id}:{hc.window_s}:{hc.thermal_tau_s}"
     engine.load_baseline(store.get(baseline_key))
+    previous = store.get("endpoint")
+    if previous != endpoint:
+        store.put("endpoint", endpoint)
+        if previous:
+            store.add_event(time.time(), "info", "system", None,
+                            f"controller changed from {previous} to {endpoint}: earlier trends and events are from the old one")
 
     def condition_tick() -> None:
         t = time.time()
         sample = bridge.numeric_sample()
-        store.add(t, sample)
-        for ev in engine.ingest(t, sample):
-            store.add_event(ev.t, ev.level, ev.scope, ev.feature, ev.message, ev.data)
-            if ev.scope == "system" and ev.message.startswith("baseline learned"):
+        events = engine.ingest(t, sample)   # first: a full disk must not stop the monitoring
+        try:
+            store.add(t, sample)
+            for ev in events:
+                store.add_event(ev.t, ev.level, ev.scope, ev.feature, ev.message, ev.data)
+            if events and not engine.learning:   # the baseline, and which alarms are up, survive a restart
                 store.put(baseline_key, engine.baseline_state())
+        except Exception as exc:
+            store.error = f"{type(exc).__name__}: {exc}"
+            log.exception("trend store error")
+
+    def full_snapshot() -> dict[str, Any]:
+        snap = bridge.snapshot()
+        snap["recording"] = recorder.status()
+        st = engine.state()
+        snap["condition"] = {"learning": st["learning"], "baseline_done": st["baseline_done"],
+                             "baseline_needed": st["baseline_needed"],
+                             "levels": {k: v["level"] for k, v in st["scopes"].items()}}
+        return snap
 
     async def pump() -> None:
         period = 1.0 / settings.stream.rate_hz
@@ -81,22 +130,20 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
         next_t = loop.time()
         while True:
             next_t += period
+            try:   # condition monitoring and recording must never cost the real-time twin its frames
+                condition_tick()
+            except Exception:
+                log.exception("condition monitoring error")
             try:
-                snap = bridge.snapshot()
+                snap = full_snapshot()
                 frame = frame_from_snapshot(snap)
                 history.append(frame)
-                recorder.tick(frame)
-                snap["recording"] = recorder.status()
-                try:   # condition monitoring must never cost the real-time twin its frames
-                    condition_tick()
-                except Exception:
-                    log.exception("condition monitoring error")
-                st = engine.state()
-                snap["condition"] = {"learning": st["learning"], "baseline_done": st["baseline_done"],
-                                     "baseline_needed": st["baseline_needed"],
-                                     "levels": {k: v["level"] for k, v in st["scopes"].items()}}
-                latest.clear()
-                latest.update(snap)
+                try:
+                    recorder.tick(frame)
+                except Exception as exc:   # e.g. disk full
+                    log.exception("recording stopped")
+                    with contextlib.suppress(Exception):
+                        recorder.stop(reason=f"failed: {type(exc).__name__}: {exc}")
                 msg = json.dumps(snap, default=str)
                 for q in list(clients):
                     if q.full():  # slow client: drop its oldest frame rather than block everyone
@@ -111,6 +158,7 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
+        recorder.recover()
         await bridge.start()
         task = asyncio.create_task(pump(), name="stream-pump")
         try:
@@ -120,20 +168,22 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
             if recorder.active:
-                recorder.stop(reason="server shutdown")
+                with contextlib.suppress(OSError):
+                    recorder.stop(reason="server shutdown")
+            await bridge.stop()   # first, so that a store error cannot leave the session open
             store.close()
-            await bridge.stop()
 
     app = FastAPI(title="krc-twin", version="0.2.0", lifespan=lifespan,
                   description="Read-only OPC UA bridge and digital twin for KUKA KRC controllers.")
     origins = [o.strip() for o in os.environ.get("KRC_TWIN_CORS", "http://localhost:3000,http://127.0.0.1:3000").split(",") if o.strip()]
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST"],
                        allow_headers=["Authorization", "Content-Type"])
+    app.add_middleware(OriginGuard, origins=origins)
     app.state.bridge, app.state.recorder, app.state.history = bridge, recorder, history
     app.state.engine, app.state.store = engine, store
 
     def check(provided: str | None) -> None:
-        if token and not (provided and secrets.compare_digest(provided, token)):
+        if token and not _same(provided, token):
             raise HTTPException(401, "missing or invalid API token")
 
     def auth(request: Request) -> None:
@@ -142,11 +192,10 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
 
     app.state.auth_dep = auth
 
-    def current() -> dict[str, Any]:
-        return dict(latest) if latest else bridge.snapshot()
+    # Routes that touch live state are async: they run on the event loop, so they cannot race the pump.
 
     @app.get("/api/health")
-    def health() -> JSONResponse:
+    async def health() -> JSONResponse:
         """Liveness of this process plus a summary; 503 when the controller link is down or stale."""
         c = bridge.conn
         ok = c.state == "connected" and not bridge.stale
@@ -156,8 +205,8 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
         return JSONResponse(body, status_code=200 if ok else 503)
 
     @app.get("/api/state", dependencies=[Depends(auth)])
-    def state() -> dict[str, Any]:
-        return current()
+    async def state() -> dict[str, Any]:
+        return full_snapshot()
 
     @app.get("/api/profile", dependencies=[Depends(auth)])
     def profile() -> dict[str, Any]:
@@ -165,7 +214,7 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
         return {**p.raw, "home_points": forward_kinematics(p, list(p.home_deg))}
 
     @app.get("/api/history", dependencies=[Depends(auth)])
-    def get_history(seconds: float = Query(60, gt=0, le=3600)) -> dict[str, Any]:
+    async def get_history(seconds: float = Query(60, gt=0, le=3600)) -> dict[str, Any]:
         frames = history.since(seconds)
         return {"joints": bridge.joints, "frames": [f.to_json() for f in frames],
                 "stats": motion_stats(frames, bridge.joints)}
@@ -175,7 +224,7 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
         return {"active": recorder.status(), "recordings": recorder.list()}
 
     @app.post("/api/recordings", dependencies=[Depends(auth)], status_code=201)
-    def start_recording(body: StartRecording) -> dict[str, Any]:
+    async def start_recording(body: StartRecording) -> dict[str, Any]:
         ctx = {"endpoint": settings.controller.endpoint, "robot_profile": bridge.profile.id,
                "profile_verified": bridge.profile.verified, "rate_hz": settings.stream.rate_hz,
                "device": bridge.device, "namespaces": bridge.conn.namespaces,
@@ -185,9 +234,11 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
             return recorder.start(body.name, ctx)
         except RecordingError as e:
             raise HTTPException(409, str(e)) from e
+        except OSError as e:
+            raise HTTPException(500, f"cannot write the recording: {e}") from e
 
     @app.post("/api/recordings/stop", dependencies=[Depends(auth)])
-    def stop_recording() -> dict[str, Any]:
+    async def stop_recording() -> dict[str, Any]:
         try:
             return recorder.stop()
         except RecordingError as e:
@@ -205,7 +256,7 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
     def get_recording(rid: str, max_frames: int = Query(2000, ge=10, le=100_000)) -> dict[str, Any]:
         meta = _get(rid, lambda: recorder.meta(rid))
         frames = _get(rid, lambda: list(recorder.frames(rid)))
-        step = max(1, len(frames) // max_frames)
+        step = max(1, math.ceil(len(frames) / max_frames))
         return {"meta": meta, "stats": motion_stats(frames, bridge.joints),
                 "decimation": step, "frames": [f.to_json() for f in frames[::step]]}
 
@@ -219,11 +270,10 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
     # ---------------- condition monitoring ----------------
 
     @app.get("/api/condition", dependencies=[Depends(auth)])
-    def condition() -> dict[str, Any]:
+    async def condition() -> dict[str, Any]:
         """Health per axis and controller, what the controller offers, and external sensor status."""
-        snap = current()
-        offered = {k: v for k, v in bridge.discovery.items()}
-        return {**engine.state(), "discovery": offered,
+        snap = bridge.snapshot()
+        return {**engine.state(), "discovery": bridge.discovery, "stale": snap["stale"], "storage_error": store.error,
                 "vibration_configured": bool(vibration_map(settings)),
                 "external": snap.get("external", {}), "controller": snap.get("controller", {}),
                 "robot": snap.get("robot", {})}
@@ -235,15 +285,18 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
     @app.get("/api/condition/trend", dependencies=[Depends(auth)])
     def trend(signal: str = Query(..., max_length=120), hours: float = Query(24, gt=0, le=24 * 365),
               max_points: int = Query(500, ge=10, le=5000)) -> dict[str, Any]:
-        since = time.time() - hours * 3600
-        return {"signal": signal, "bucket_s": store.bucket_s, "points": store.series(signal, since, max_points=max_points)}
+        now = time.time()
+        since = now - hours * 3600
+        return {"signal": signal, "bucket_s": store.bucket_s, "now": now,
+                "point_s": store.point_s(since, now, max_points),
+                "points": store.series(signal, since, now, max_points)}
 
     @app.get("/api/condition/events", dependencies=[Depends(auth)])
     def events(hours: float = Query(24 * 7, gt=0, le=24 * 365), limit: int = Query(200, ge=1, le=2000)) -> dict[str, Any]:
         return {"events": store.events(time.time() - hours * 3600, limit)}
 
     @app.post("/api/condition/baseline/reset", dependencies=[Depends(auth)])
-    def reset_baseline() -> dict[str, Any]:
+    async def reset_baseline() -> dict[str, Any]:
         """Forget the learned healthy baseline (e.g. after maintenance or a program change) and relearn."""
         nonlocal engine
         store.delete(baseline_key)
@@ -254,7 +307,7 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
 
     @app.websocket("/ws/state")
     async def ws_state(ws: WebSocket, token_q: str | None = Query(None, alias="token")) -> None:
-        if token and not (token_q and secrets.compare_digest(token_q, token)):
+        if token and not _same(token_q, token):
             await ws.close(code=4401)
             return
         await ws.accept()

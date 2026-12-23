@@ -93,7 +93,7 @@ def test_hard_limit_alarms_once_and_clears_once():
 
 def test_link_down_during_learning_does_not_complete_baseline():
     """Empty samples (controller unreachable) must neither count as baseline nor fake a 'learned' event."""
-    cfg = HealthConfig(window_s=10, baseline_windows=5)
+    cfg = HealthConfig(window_s=10, baseline_windows=5, thermal_tau_s=10)
     eng = HealthEngine(cfg, J, sample_hz=20)
     events = []
     for k in range(20 * 600):          # 10 minutes at 20 Hz with nothing from the controller
@@ -217,7 +217,7 @@ def test_condition_api_and_sim_wear(settings):
     vib = FakeVibrationSensor(krc.model, port=free_port())
     settings.controller.endpoint = krc.endpoint
     settings.external_sources = [_vib_source(vib.port)]
-    settings.health.window_s, settings.health.baseline_windows = 1, 5
+    settings.health.window_s, settings.health.baseline_windows, settings.health.thermal_tau_s = 1, 5, 1
     app = with_simulator(create_app(settings), SimRig(krc, vib))
     with TestClient(app) as c:
         deadline = time.monotonic() + 20
