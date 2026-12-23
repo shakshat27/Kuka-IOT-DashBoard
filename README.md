@@ -47,6 +47,23 @@ Open <http://localhost:3000>. The robot should be orange and moving, with a gree
 2. Under **Simulator controls**, press **Inject** to wear out the A3 gearbox.
 3. A3, and only A3, goes to WATCH and then ALARM. **Heal** removes the wear.
 
+**5. Watch a real robot wear out.** Click **Wear replay** at the top, or open <http://localhost:3000/wear>. It replays a real experiment in which a six-axis robot ran until one gearbox wore out, and shows the detector finding the joint. For the same result as a table, run this in the `server` folder:
+
+```powershell
+.venv\Scripts\krc-twin wear
+```
+
+## Look for wear in your own torque traces
+
+KUKA's OPC UA interface doesn't offer motor torque, so this needs trace files exported from the controller. It has been tested on a simulated KR 16 arm and on the real experiment above, but **not on a KUKA robot**.
+
+1. Save each recording as a CSV with the columns `t` (seconds), `q1` to `q6` (degrees) and `tau1` to `tau6` (motor torque in Nm at the joint), sampled at least every 20 ms. Every joint has to move.
+2. Put at least 24 recordings of the healthy robot in one folder, some cold and some warm. Put newer recordings of the same motions in another, named so that they sort by date.
+3. In the `server` folder:
+   ```powershell
+   .venv\Scripts\krc-twin wear-check --profile kr16_2 --healthy C:\traces\healthy --later C:\traces\later
+   ```
+
 ## Connect a real KR C5
 
 Everything here only reads from the controller. Run the commands in the `server` folder.
@@ -140,14 +157,16 @@ In the `server` folder:
 .venv\Scripts\python -m pytest -q
 ```
 
-84 tests, run against the simulated controller (about 2 minutes). For the dashboard, run `npm run typecheck` in the main folder.
+92 tests, run against the simulated controller (about 2 minutes). For the dashboard, run `npm run typecheck` in the main folder.
 
 ## Good to know
 
 - **It gives early warnings, not a remaining-life estimate.** It tells you an axis now behaves differently from when it was healthy.
-- **The wear detection has only seen simulated faults**, not real gearbox failures.
+- **The Health tab has only seen simulated faults.** The separate torque method behind **Wear replay** was tested on a real gearbox failure: it found the worn joint in all 7 motions it could judge and hadn't been tuned on, but late (850 to 1,280 of about 55,000 cycles before the end) and with a false alarm in 3 of them. That robot is a Mitsubishi, not a KUKA.
 - **`opc_server.py` is the old 2025 prototype.** Don't run it.
 
 How the monitoring works, the full runbook, the API and known issues: [docs/details.md](docs/details.md).
 
-MIT licence. KUKA is a trademark of KUKA AG; this project is not affiliated with or endorsed by KUKA.
+What changed recently: [CHANGELOG.md](CHANGELOG.md).
+
+MIT licence, except the wear experiment data in `server/krc_twin/data`, which is CC BY-SA 4.0 ([details](server/krc_twin/data/README.md)). KUKA is a trademark of KUKA AG; this project is not affiliated with or endorsed by KUKA.

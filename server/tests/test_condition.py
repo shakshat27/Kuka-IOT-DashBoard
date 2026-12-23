@@ -231,7 +231,10 @@ def test_condition_api_and_sim_wear(settings):
         assert st["discovery"]["joint.A3.effective_load_rate"].startswith("ns=8;i=")
         assert "A3" in st["scopes"] and "controller" in st["scopes"]
         assert "joint.A1.motor_temperature" in c.get("/api/condition/signals").json()["signals"]
-        pts = c.get("/api/condition/trend", params={"signal": "joint.A1.motor_temperature", "hours": 1}).json()["points"]
+        pts = []
+        while len(pts) < 2 and time.monotonic() < deadline + 10:  # stored once per window; a busy PC lags behind
+            pts = c.get("/api/condition/trend", params={"signal": "joint.A1.motor_temperature", "hours": 1}).json()["points"]
+            time.sleep(0.2)
         assert len(pts) >= 2
         events = c.get("/api/condition/events").json()["events"]
         assert any(e["message"].startswith("baseline learned") for e in events)

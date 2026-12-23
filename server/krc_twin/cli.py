@@ -135,6 +135,41 @@ def _probe(args: argparse.Namespace) -> None:
         print(text)
 
 
+def _wear(_args: argparse.Namespace) -> None:
+    from .wear import summary
+
+    s = summary()
+    print(f"{s['robot']}; joint {s['damaged_joint']} was the one that wore out")
+    print(f"{'operation':<16}{'recordings':>11}{'J' + str(s['damaged_joint']) + ' alarm at cycle':>19}{'last cycle':>12}   false alarms")
+    for o in s["operations"]:
+        alarm = o["alarm"][s["damaged_joint"] - 1]
+        print(f"{o['id'] + ('' if o['unseen'] else ' (design)'):<16}{o['recordings']:>11}{alarm if alarm is not None else 'none':>19}"
+              f"{o['last_cycle']:>12}   {', '.join(f'J{j}' for j in o['false_alarms']) or '-'}")
+    unseen = [o for o in s["operations"] if o["unseen"]]
+    print(f"\nunseen operations: worn joint found in {sum(o['found'] for o in unseen)} of {len(unseen)}, "
+          f"false alarms in {sum(bool(o['false_alarms']) for o in unseen)}")
+    print(f"{s['not_judged']} more operations couldn't be judged: they are partial motions in which joint 4 stands still")
+    print(f"Data: {s['source']}, {s['license']}")
+
+
+def _wear_check(args: argparse.Namespace) -> None:
+    from pathlib import Path
+
+    from .profile import ProfileError, load_profile
+    from .wear import TraceError, check
+
+    try:
+        r = check(load_profile(args.profile), Path(args.healthy), Path(args.later))
+    except (TraceError, ProfileError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    for j in r["joints"]:
+        state = f"ALARM since {j['alarm_at']}" if j["alarm_at"] else "ok"
+        print(f"{j['joint']}: friction {j['rise_nm']:+.2f} Nm against healthy, limit {j['limit_nm']:.2f} Nm  {state}")
+    if r["in_a_row"] < 8:
+        print(f"note: only {r['recordings']} later recordings, so an alarm needs just {r['in_a_row']} in a row")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="krc-twin", description=__doc__)
     p.add_argument("--log-level", default="info")
@@ -170,6 +205,15 @@ def main(argv: list[str] | None = None) -> None:
     pr.add_argument("--max-nodes", type=int, default=5000)
     pr.add_argument("--out", help="write JSON here instead of stdout")
     pr.set_defaults(fn=_probe)
+
+    w = sub.add_parser("wear", help="find the worn joint in a real robot's wear experiment (no robot needed)")
+    w.set_defaults(fn=_wear)
+
+    wc = sub.add_parser("wear-check", help="look for a worn joint in your own torque traces (CSV)")
+    wc.add_argument("--profile", default="kr16_2", help="robot profile, for the arm's geometry")
+    wc.add_argument("--healthy", required=True, help="folder of CSV traces from the healthy robot")
+    wc.add_argument("--later", required=True, help="folder of newer CSV traces of the same motions")
+    wc.set_defaults(fn=_wear_check)
 
     args = p.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")

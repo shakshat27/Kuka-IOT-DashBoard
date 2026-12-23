@@ -1,5 +1,6 @@
 "use client"
 
+import Link from "next/link"
 import dynamic from "next/dynamic"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Activity, AlertTriangle, Box, Lock } from "lucide-react"
@@ -43,6 +44,7 @@ export function TwinDashboard() {
         <span className="text-lg font-bold text-orange-600">krc-twin</span>
         <span className="hidden text-sm text-muted-foreground sm:inline">real2sim digital twin for KUKA KRC controllers</span>
         <div className="ml-auto flex items-center gap-2">
+          <Link href="/wear" className="text-sm underline-offset-4 hover:underline">Wear replay</Link>
           <Badge variant="outline" className="gap-1">
             <Lock className="h-3 w-3" /> read-only
           </Badge>

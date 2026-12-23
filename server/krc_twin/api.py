@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from . import wear
 from .bridge import KrcBridge
 from .config import Settings
 from .health import HealthEngine
@@ -304,6 +305,18 @@ def create_app(settings: Settings, bridge: KrcBridge | None = None) -> FastAPI:
         app.state.engine = engine
         store.add_event(time.time(), "info", "system", None, "baseline reset by user; relearning", {})
         return engine.state()
+
+    # ---------------- a real wear experiment, replayed (not this robot) ----------------
+
+    @app.get("/api/wear", dependencies=[Depends(auth)])
+    def wear_summary() -> dict[str, Any]:
+        return wear.summary()
+
+    @app.get("/api/wear/{op}", dependencies=[Depends(auth)])
+    def wear_replay(op: str) -> dict[str, Any]:
+        if op not in wear.experiment()["runs"]:
+            raise HTTPException(404, "unknown operation")
+        return wear.replay(op)
 
     @app.websocket("/ws/state")
     async def ws_state(ws: WebSocket, token_q: str | None = Query(None, alias="token")) -> None:

@@ -83,6 +83,43 @@ After a baseline from one steady program the learned range is narrow (about ±5 
 
 These numbers describe the detector against this simulator's fault model, not against real gearbox failures.
 
+## Finding a worn joint from torque
+
+`server/krc_twin/wear.py` needs only joint angles and motor torques.
+
+1. **Healthy model.** `dynamics.py` writes the arm's equations of motion as a linear regression: torque = Y(motion) x parameters. Masses, inertias and friction then come from least squares on ordinary motion of the healthy robot.
+2. **Friction per recording.** What the model doesn't explain is split into a part that opposes motion (extra friction) and a constant.
+3. **Shared changes removed.** Friction falls as grease warms up, in all joints at once. Each joint's friction is predicted from the other five, and only the difference counts.
+4. **Alarm** when that difference stays above the joint's limit for 8 recordings in a row. The limit is 10% of the joint's healthy friction or 8 robust standard deviations of its healthy noise, whichever is larger.
+
+### Tested on a real gearbox failure
+
+ME-AD (MERL, [doi.org/10.5281/zenodo.20817530](https://doi.org/10.5281/zenodo.20817530), CC BY-SA 4.0) recorded a Mitsubishi RV-7FM-D1-S15 whose joint 3 gearbox had its grease removed, over about 55,000 cycles and 16 motions. The settings above were chosen on motion 1053 and then frozen, and nothing was changed after looking at the other 15.
+
+| Motion | Joint 3 alarm at cycle | Cycles before the end | False alarms |
+|---|---|---|---|
+| 1050 | 53,781 | 1,160 | none |
+| 1051 | 53,940 | 1,000 | none |
+| 1052 | 53,659 | 1,280 | joint 6 at 33,103 |
+| 1053 (used for tuning) | 53,815 | 1,123 | none |
+| 1100 | 54,077 | 929 | joint 1 at 54,837 |
+| 1101 | 54,156 | 849 | none |
+| 1102 | 54,077 | 929 | joint 1 at 54,357 |
+| 1103 | 54,157 | 849 | none |
+
+So the worn joint was found in 7 of 7 unseen motions, with a false alarm in 3. Motions 1100 to 1103 run at twice the speed of the one the healthy model came from. Both joint 1 alarms came after the joint 3 alarm.
+
+**Eight motions could not be judged.** The 2000 to 2500, 3000 and 3100 recordings are short partial motions in which joint 4 stands still, and the detector needs all six joints. In four of them the other five joints do move. Run afterwards on those five joints with the same settings, the detector gave no alarm at all. Their recordings stop near cycle 41,000. In the full motions nothing is wrong at that point either, but the two counts may not be comparable, so this counts neither for nor against the method.
+
+Limits of this result:
+
+- It is one robot and one failure, seen through 16 motions of the same life. It isn't 16 independent tests.
+- The warning comes late: 850 to 1,280 cycles before the end of the experiment, about 2% of the robot's life.
+- The first 20,000 cycles are used to learn what healthy looks like.
+- Removing the grease wears a gearbox differently from normal ageing.
+
+`server/tools/build_mead_friction.py` rebuilds the shipped numbers from the public data.
+
 ## How the simulator makes its data
 
 `server/krc_twin/sim_model.py`, a plain step function, so tests can run hours of robot time in seconds:
